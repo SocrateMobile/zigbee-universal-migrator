@@ -886,6 +886,11 @@ class ZigbeeMigratorPanel extends HTMLElement {
           background: rgba(255, 255, 255, 0.1);
         }
         .device-badge.selected .badge-check { background: var(--accent); color: #0d1117; }
+        .status-dot {
+          width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; display: inline-block;
+        }
+        .status-dot.online { background: #34d399; box-shadow: 0 0 6px rgba(52, 211, 153, 0.75); }
+        .status-dot.offline { background: #f87171; box-shadow: 0 0 6px rgba(248, 113, 113, 0.65); }
       </style>
 
       <div class="ha-header ${this._narrow ? "force-show" : ""}">
@@ -1553,9 +1558,18 @@ class ZigbeeMigratorPanel extends HTMLElement {
       const selected = this._wizardSelectedIds.has(d.internal_id);
       const label = d.custom_name || d.original_name || d.model || d.internal_id;
       const meta = [d.area_name, d.ieee_address || d.internal_id].filter(Boolean).join(" • ");
+      const isOnline = typeof d.is_online === "boolean"
+        ? d.is_online
+        : (d.entities || []).some((e) => {
+            const st = this._hass?.states?.[e.old_entity_id]?.state;
+            return st && st !== "unavailable" && st !== "unknown";
+          });
+      const dotClass = isOnline ? "online" : "offline";
+      const dotTitle = isOnline ? "En ligne" : "Hors ligne";
       return `
         <button type="button" class="device-badge ${selected ? "selected" : ""}" data-dev-id="${_escapeHtml(d.internal_id)}">
           <span class="badge-check">${selected ? "✓" : "+"}</span>
+          <span class="status-dot ${dotClass}" title="${dotTitle}" aria-label="${dotTitle}"></span>
           <span>
             <strong>${_escapeHtml(label)}</strong>
             <span class="sub" style="display:block;font-size:11px;">${_escapeHtml(meta)}</span>

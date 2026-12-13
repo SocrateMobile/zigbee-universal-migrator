@@ -427,10 +427,31 @@ async def ws_wizard_source_devices(
     except Exception as err:
         connection.send_error(msg["id"], "list_devices_failed", str(err))
         return
+    devices_payload: list[dict[str, Any]] = []
+    for d in devices:
+        d_dict = d.to_dict()
+        d_dict["is_online"] = _compute_device_online(hass, d.entities)
+        devices_payload.append(d_dict)
+
     connection.send_result(
         msg["id"],
-        {"devices": [d.to_dict() for d in devices]},
+        {"devices": devices_payload},
     )
+
+
+def _compute_device_online(hass: HomeAssistant, entities: list[Any]) -> bool:
+    """Return True if at least one entity of the device is currently available in HA."""
+    if not entities:
+        return False
+    saw_any = False
+    for ent in entities:
+        state_obj = hass.states.get(ent.old_entity_id)
+        if state_obj is None:
+            continue
+        saw_any = True
+        if state_obj.state not in ("unavailable", "unknown"):
+            return True
+    return False if saw_any else False
 
 
 @websocket_api.websocket_command(
