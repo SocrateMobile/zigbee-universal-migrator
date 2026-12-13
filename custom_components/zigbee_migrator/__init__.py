@@ -31,6 +31,7 @@ from .engine import (
     QuirkGenerator,
     RegistryMapper,
 )
+from .http_views import async_register_http_views
 from .models import QuirkSpec
 from .websocket_api import async_register_websocket_commands
 
@@ -64,6 +65,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     async_register_websocket_commands(hass)
+    async_register_http_views(hass)
     _async_register_services(hass, orchestrator, mapper, quirk_gen)
 
     # Register static frontend & DomoLink-style sidebar panel

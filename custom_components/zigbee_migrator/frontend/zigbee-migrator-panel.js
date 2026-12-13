@@ -57,6 +57,8 @@ class ZigbeeMigratorPanel extends HTMLElement {
     this._bundlePath = "/config/.storage/zigbee_export.zbmig";
     this._bundlePassword = "";
     this._extArchivePath = "";
+    this._autoDownloadBackup = true;
+    this._lastRestoreResult = null;
   }
 
   set hass(hass) {
@@ -165,7 +167,82 @@ class ZigbeeMigratorPanel extends HTMLElement {
     }
   }
 
+  async _downloadPcBackup() {
+    if (!this._hass?.fetchWithAuth) {
+      this._showToast("fetchWithAuth indisponible dans cette version de HA.");
+      return false;
+    }
+    this._busy = true;
+    this._render();
+    try {
+      const resp = await this._hass.fetchWithAuth("/api/zigbee_migrator/backup/download");
+      if (!resp.ok) {
+        const txt = await resp.text();
+        throw new Error(txt || `HTTP ${resp.status}`);
+      }
+      const cd = resp.headers.get("Content-Disposition") || "";
+      const match = cd.match(/filename="([^"]+)"/);
+      const filename = match ? match[1] : `ha_zigbee_backup_${Date.now()}.zip`;
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      this._showToast(`Sauvegarde téléchargée sur votre PC/Mac : ${filename}`);
+      return true;
+    } catch (err) {
+      this._showToast(`Erreur sauvegarde PC/Mac : ${err?.message || err}`);
+      return false;
+    } finally {
+      this._busy = false;
+      this._render();
+    }
+  }
+
+  async _restorePcBackup(file) {
+    if (!file) {
+      this._showToast("Sélectionnez d'abord un fichier .zip de sauvegarde.");
+      return;
+    }
+    if (!this._hass?.fetchWithAuth) return;
+    this._busy = true;
+    this._render();
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const resp = await this._hass.fetchWithAuth("/api/zigbee_migrator/backup/restore", {
+        method: "POST",
+        body: fd,
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data?.error || `HTTP ${resp.status}`);
+      }
+      this._lastRestoreResult = data;
+      this._showToast(
+        `Restauration réussie (${(data.restored_files || []).length} fichiers). Redémarrez Home Assistant / vos add-ons Zigbee.`
+      );
+      await this._loadAudit();
+    } catch (err) {
+      this._showToast(`Erreur restauration : ${err?.message || err}`);
+    } finally {
+      this._busy = false;
+      this._render();
+    }
+  }
+
   async _runMigration() {
+    if (this._autoDownloadBackup) {
+      const ok = await this._downloadPcBackup();
+      if (!ok) {
+        this._showToast("Migration annulée : la sauvegarde préalable sur PC/Mac a échoué.");
+        return;
+      }
+    }
     this._busy = true;
     this._render();
     try {
@@ -415,6 +492,24 @@ class ZigbeeMigratorPanel extends HTMLElement {
       </div>
 
       <div class="card" style="margin-top:16px;">
+        <h3 style="margin:0 0 8px;">Sauvegarde & Restauration sur PC / Mac (.zip)</h3>
+        <div class="sub" style="margin-bottom:12px;">
+          Téléchargez une archive complète de toutes vos intégrations Zigbee présentes (ZHA <code>zigbee.db</code>, Zigbee2MQTT, deCONZ <code>zll.db</code>, ZiGate, Quirks, Converters et registres HA) avant toute manipulation.
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+          <button id="btn-pc-download" class="primary" ${this._busy ? "disabled" : ""}>Télécharger la sauvegarde (.zip) sur PC / Mac</button>
+          <input id="inp-pc-restore" type="file" accept=".zip" style="font-size:12px;color:#8b949e;" />
+          <button id="btn-pc-restore" class="danger" ${this._busy ? "disabled" : ""}>Restaurer depuis ce .zip</button>
+        </div>
+        ${this._lastRestoreResult ? `
+          <div style="margin-top:10px;padding:10px;border-radius:10px;background:rgba(52,211,153,0.1);border:1px solid rgba(52,211,153,0.35);font-size:12px;">
+            <span class="pill-ok">Restauration effectuée :</span> ${(this._lastRestoreResult.restored_files || []).length} fichier(s) restauré(s).
+            Snapshot de sécurité créé : <code>${_escapeHtml(this._lastRestoreResult.pre_restore_snapshot)}</code>. Redémarrez Home Assistant.
+          </div>
+        ` : ""}
+      </div>
+
+      <div class="card" style="margin-top:16px;">
         <h3 style="margin:0 0 8px;">Snapshots & Rollback atomique</h3>
         <div class="table-wrap">
           <table>
@@ -464,6 +559,12 @@ class ZigbeeMigratorPanel extends HTMLElement {
             <input id="inp-ext" type="text" placeholder="/config/backup.zip (optionnel)" value="${_escapeHtml(this._extArchivePath)}" style="width:100%;margin-top:6px;" />
           </div>
         </div>
+        <div style="margin-top:14px;">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input id="chk-auto-pc-backup" type="checkbox" ${this._autoDownloadBackup ? "checked" : ""} />
+            Télécharger automatiquement une sauvegarde complète (.zip) sur mon PC / Mac avant de démarrer
+          </label>
+        </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
           <button id="btn-diff" ${this._busy ? "disabled" : ""}>Analyser / Aperçu Diff</button>
           <button id="btn-migrate" class="primary" ${this._busy ? "disabled" : ""}>Lancer la Migration Complète</button>
@@ -508,6 +609,12 @@ class ZigbeeMigratorPanel extends HTMLElement {
             <div class="kpi-label">Mot de passe de chiffrement</div>
             <input id="inp-bpass" type="password" value="${_escapeHtml(this._bundlePassword)}" placeholder="Mot de passe robuste" style="width:100%;margin-top:6px;" />
           </div>
+        </div>
+        <div style="margin-top:14px;">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input id="chk-auto-pc-backup" type="checkbox" ${this._autoDownloadBackup ? "checked" : ""} />
+            Télécharger automatiquement une sauvegarde complète (.zip) sur mon PC / Mac avant de démarrer
+          </label>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
           <button id="btn-export" class="primary" ${this._busy ? "disabled" : ""}>Exporter (${_escapeHtml(this._srcStack)}) → .zbmig</button>
@@ -587,6 +694,12 @@ class ZigbeeMigratorPanel extends HTMLElement {
             <div class="kpi-label">Modèle</div>
             <input id="q-model" type="text" value="TS0601" style="width:100%;margin-top:6px;" />
           </div>
+        </div>
+        <div style="margin-top:14px;">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input id="chk-auto-pc-backup" type="checkbox" ${this._autoDownloadBackup ? "checked" : ""} />
+            Télécharger automatiquement une sauvegarde complète (.zip) sur mon PC / Mac avant de démarrer
+          </label>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
           <button id="btn-sniff" class="primary" ${this._busy ? "disabled" : ""}>Écouter 0xEF00 (30s)</button>
@@ -772,6 +885,16 @@ class ZigbeeMigratorPanel extends HTMLElement {
         const p = btn.getAttribute("data-path");
         if (p) this._rollback(p);
       });
+    });
+
+    r.getElementById("btn-pc-download")?.addEventListener("click", () => this._downloadPcBackup());
+    r.getElementById("btn-pc-restore")?.addEventListener("click", () => {
+      const inp = r.getElementById("inp-pc-restore");
+      const file = inp?.files?.[0];
+      this._restorePcBackup(file);
+    });
+    r.getElementById("chk-auto-pc-backup")?.addEventListener("change", (e) => {
+      this._autoDownloadBackup = Boolean(e.target.checked);
     });
 
     r.getElementById("sel-src")?.addEventListener("change", (e) => { this._srcStack = e.target.value; });
