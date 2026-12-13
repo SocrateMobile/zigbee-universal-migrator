@@ -73,6 +73,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
     this._wizardRestarting = false;
     this._wizardScope = "all"; // "all" | "partial"
     this._wizardSourceDevices = [];
+    this._wizardDevicesError = null;
     this._wizardSelectedIds = new Set();
     this._wizardSearch = "";
   }
@@ -1024,6 +1025,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
     this._diff = null;
     this._wizardScope = "all";
     this._wizardSourceDevices = [];
+    this._wizardDevicesError = null;
     this._wizardSelectedIds = new Set();
     this._wizardSearch = "";
     this._wizardConversionResult = null;
@@ -1033,6 +1035,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
   }
 
   async _wizardLoadSourceDevices() {
+    this._wizardDevicesError = null;
     try {
       const res = await this._ws("zigbee_migrator/wizard/source_devices", {
         source_stack: this._wizardSource,
@@ -1040,7 +1043,8 @@ class ZigbeeMigratorPanel extends HTMLElement {
       });
       this._wizardSourceDevices = res.devices || [];
     } catch (err) {
-      this._showToast(`Chargement des appareils : ${err?.message || err}`);
+      this._wizardDevicesError = err?.message || String(err);
+      this._showToast(`Chargement des appareils : ${this._wizardDevicesError}`);
       this._wizardSourceDevices = [];
     }
   }
@@ -1329,6 +1333,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
                     <button id="w-btn-sel-none">Tout désélectionner</button>
                   </div>
                   <div id="w-sel-count" class="sub" style="margin-bottom:10px;"></div>
+                  ${this._wizardDevicesError ? `<div class="pill-ko" style="margin-bottom:10px;">Erreur lors du chargement des appareils : ${_escapeHtml(this._wizardDevicesError)}</div>` : ""}
                   <div id="w-badges-wrap" class="device-badges"></div>
                 </div>
               ` : ""}

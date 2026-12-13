@@ -153,11 +153,17 @@ class ZHAConnector(BaseRadioConnector):
             nodes_by_ieee: dict[str, PivotNetworkNode] = {
                 n.ieee_address: n for n in pivot.devices_network_table
             }
-            async with db.execute(
-                f"SELECT d.ieee, d.nwk, d.status, nd.value "
-                f"FROM devices_{ver} d "
-                f"LEFT JOIN node_descriptors_{ver} nd ON d.ieee = nd.ieee"
-            ) as cursor:
+            nd_cols = await _table_columns(db, f"node_descriptors_{ver}")
+            if "value" in nd_cols:
+                query = (
+                    f"SELECT d.ieee, d.nwk, d.status, nd.value "
+                    f"FROM devices_{ver} d "
+                    f"LEFT JOIN node_descriptors_{ver} nd ON d.ieee = nd.ieee"
+                )
+            else:
+                query = f"SELECT d.ieee, d.nwk, d.status, NULL FROM devices_{ver} d"
+
+            async with db.execute(query) as cursor:
                 async for ieee, nwk, _status, nd_blob in cursor:
                     ieee_norm = normalize_ieee(str(ieee))
                     nwk_hex = normalize_pan_id(int(nwk)) if isinstance(nwk, int) else normalize_pan_id(str(nwk))
@@ -180,50 +186,145 @@ class ZHAConnector(BaseRadioConnector):
             await db.close()
 
     async def extract_devices(self) -> list[PivotDevice]:
-        """Extract ZHA devices, attributes cache, endpoints, and HA entities."""
+        """Extract ZHA devices via live zigpy app.devices or introspected zigbee.db."""
+        ha_devices_by_ieee, ha_entities_by_dev = self._read_ha_registries_for_zha()
+
+        # Fast path: read directly from live zigpy ControllerApplication when ZHA is running
+        gateway = self._get_zha_gateway()
+        app = getattr(gateway, "application_controller", None) if gateway else None
+        live_devices = getattr(app, "devices", None) if app is not None else None
+        if isinstance(live_devices, dict) and live_devices:
+            devices: list[PivotDevice] = []
+            seen_ieees: set[str] = set()
+            for dev in live_devices.values():
+                if getattr(dev, "nwk", None) == 0:
+                    continue
+                ieee_norm = normalize_ieee(str(dev.ieee))
+                seen_ieees.add(ieee_norm)
+                manuf = str(getattr(dev, "manufacturer", None) or "Unknown")
+                model = str(getattr(dev, "model", None) or "Unknown")
+                ep_map: dict[int, dict[str, list[int]]] = {}
+                for ep_id, ep in getattr(dev, "endpoints", {}).items():
+                    if ep_id == 0:
+                        continue
+                    in_cls = [int(c) for c in getattr(ep, "in_clusters", {})]
+                    out_cls = [int(c) for c in getattr(ep, "out_clusters", {})]
+                    ep_map[int(ep_id)] = {
+                        "in_clusters": in_cls,
+                        "out_clusters": out_cls,
+                    }
+                uses_ef00 = any(
+                    0xEF00 in ep["in_clusters"] or 0xEF00 in ep["out_clusters"]
+                    for ep in ep_map.values()
+                )
+                ha_dev = ha_devices_by_ieee.get(ieee_norm, {})
+                dev_id = ha_dev.get("id", ieee_norm)
+                devices.append(
+                    PivotDevice(
+                        internal_id=str(dev_id),
+                        ieee_address=ieee_norm,
+                        manufacturer=str(ha_dev.get("manufacturer") or manuf),
+                        model=str(ha_dev.get("model") or model),
+                        sw_version=ha_dev.get("sw_version"),
+                        original_name=ha_dev.get("name"),
+                        custom_name=ha_dev.get("name_by_user"),
+                        area_name=ha_dev.get("area_name"),
+                        source_domain=STACK_ZHA,
+                        entities=ha_entities_by_dev.get(dev_id, []),
+                        quirk_spec=QuirkSpec(
+                            manufacturer=manuf,
+                            model=model,
+                            ieee_address=ieee_norm,
+                            uses_tuya_ef00=uses_ef00,
+                            endpoints=ep_map,
+                            source_stack=STACK_ZHA,
+                        ),
+                        extra_metadata={"nwk": getattr(dev, "nwk", None)},
+                    )
+                )
+            if devices:
+                return devices
+
         if not await self.is_available():
+            if ha_devices_by_ieee:
+                return self._build_devices_from_ha_only(
+                    ha_devices_by_ieee, ha_entities_by_dev
+                )
             raise ConnectorError(f"ZHA database not found at {self._db_path}")
 
         db = await self._open_aiosqlite()
         try:
             ver = await self._detect_schema_suffix(db)
 
-            # Load attributes cache (manufacturer = 0x0004, model = 0x0005 on Basic cluster 0x0000)
+            # Load attributes cache (supports both cluster_id/attr_id and legacy cluster/attrid)
             attrs_by_ieee: dict[str, dict[tuple[int, int, int], Any]] = {}
-            async with db.execute(
-                f"SELECT ieee, endpoint_id, cluster, attrid, value FROM attributes_cache_{ver}"
-            ) as cursor:
-                async for ieee, ep_id, cluster, attrid, value in cursor:
-                    ieee_norm = normalize_ieee(str(ieee))
-                    attrs_by_ieee.setdefault(ieee_norm, {})[
-                        (int(ep_id), int(cluster), int(attrid))
-                    ] = value
+            attr_table = f"attributes_cache_{ver}"
+            attr_cols = await _table_columns(db, attr_table)
+            cluster_col = (
+                "cluster_id"
+                if "cluster_id" in attr_cols
+                else ("cluster" if "cluster" in attr_cols else None)
+            )
+            attr_col = (
+                "attr_id"
+                if "attr_id" in attr_cols
+                else ("attrid" if "attrid" in attr_cols else None)
+            )
+            if cluster_col and attr_col and "value" in attr_cols:
+                async with db.execute(
+                    f"SELECT ieee, endpoint_id, {cluster_col}, {attr_col}, value FROM {attr_table}"
+                ) as cursor:
+                    async for ieee, ep_id, cluster, attrid, value in cursor:
+                        ieee_norm = normalize_ieee(str(ieee))
+                        attrs_by_ieee.setdefault(ieee_norm, {})[
+                            (int(ep_id), int(cluster), int(attrid))
+                        ] = value
 
-            # Load endpoints & clusters
+            # Load endpoints & clusters (supports in_clusters_vXX/out_clusters_vXX & legacy clusters_vXX)
             eps_by_ieee: dict[str, dict[int, dict[str, list[int]]]] = {}
-            async with db.execute(
-                f"SELECT ieee, endpoint_id, profile_id, device_type FROM endpoints_{ver}"
-            ) as cursor:
-                async for ieee, ep_id, _prof, _dev_type in cursor:
-                    ieee_norm = normalize_ieee(str(ieee))
-                    eps_by_ieee.setdefault(ieee_norm, {})[int(ep_id)] = {
-                        "in_clusters": [],
-                        "out_clusters": [],
-                    }
+            if await _table_exists(db, f"endpoints_{ver}"):
+                async with db.execute(
+                    f"SELECT ieee, endpoint_id FROM endpoints_{ver}"
+                ) as cursor:
+                    async for ieee, ep_id in cursor:
+                        ieee_norm = normalize_ieee(str(ieee))
+                        eps_by_ieee.setdefault(ieee_norm, {})[int(ep_id)] = {
+                            "in_clusters": [],
+                            "out_clusters": [],
+                        }
 
-            async with db.execute(
-                f"SELECT ieee, endpoint_id, cluster_type, cluster FROM clusters_{ver}"
-            ) as cursor:
-                async for ieee, ep_id, ctype, cluster in cursor:
-                    ieee_norm = normalize_ieee(str(ieee))
-                    ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
-                        int(ep_id), {"in_clusters": [], "out_clusters": []}
-                    )
-                    key = "in_clusters" if int(ctype) == 0 else "out_clusters"
-                    ep_dict[key].append(int(cluster))
+            if await _table_exists(db, f"in_clusters_{ver}"):
+                async with db.execute(
+                    f"SELECT ieee, endpoint_id, cluster FROM in_clusters_{ver}"
+                ) as cursor:
+                    async for ieee, ep_id, cluster in cursor:
+                        ieee_norm = normalize_ieee(str(ieee))
+                        ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
+                            int(ep_id), {"in_clusters": [], "out_clusters": []}
+                        )
+                        ep_dict["in_clusters"].append(int(cluster))
 
-            # Map HA registry metadata if running inside HA
-            ha_devices_by_ieee, ha_entities_by_dev = self._read_ha_registries_for_zha()
+            if await _table_exists(db, f"out_clusters_{ver}"):
+                async with db.execute(
+                    f"SELECT ieee, endpoint_id, cluster FROM out_clusters_{ver}"
+                ) as cursor:
+                    async for ieee, ep_id, cluster in cursor:
+                        ieee_norm = normalize_ieee(str(ieee))
+                        ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
+                            int(ep_id), {"in_clusters": [], "out_clusters": []}
+                        )
+                        ep_dict["out_clusters"].append(int(cluster))
+            elif await _table_exists(db, f"clusters_{ver}"):
+                async with db.execute(
+                    f"SELECT ieee, endpoint_id, cluster_type, cluster FROM clusters_{ver}"
+                ) as cursor:
+                    async for ieee, ep_id, ctype, cluster in cursor:
+                        ieee_norm = normalize_ieee(str(ieee))
+                        ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
+                            int(ep_id), {"in_clusters": [], "out_clusters": []}
+                        )
+                        key = "in_clusters" if int(ctype) == 0 else "out_clusters"
+                        ep_dict[key].append(int(cluster))
 
             devices: list[PivotDevice] = []
             seen_ieees: set[str] = set()
@@ -279,27 +380,38 @@ class ZHAConnector(BaseRadioConnector):
                     )
 
             # Fallback: include any ZHA devices present in HA registry not found in zigbee.db
-            for ieee_norm, ha_dev in ha_devices_by_ieee.items():
-                if ieee_norm in seen_ieees:
-                    continue
-                dev_id = ha_dev.get("id", ieee_norm)
-                devices.append(
-                    PivotDevice(
-                        internal_id=str(dev_id),
-                        ieee_address=ieee_norm,
-                        manufacturer=str(ha_dev.get("manufacturer") or "Unknown"),
-                        model=str(ha_dev.get("model") or "Unknown"),
-                        sw_version=ha_dev.get("sw_version"),
-                        original_name=ha_dev.get("name"),
-                        custom_name=ha_dev.get("name_by_user"),
-                        area_name=ha_dev.get("area_name"),
-                        source_domain=STACK_ZHA,
-                        entities=ha_entities_by_dev.get(dev_id, []),
-                    )
-                )
+            for dev in self._build_devices_from_ha_only(
+                ha_devices_by_ieee, ha_entities_by_dev
+            ):
+                if dev.ieee_address not in seen_ieees:
+                    devices.append(dev)
             return devices
         finally:
             await db.close()
+
+    @staticmethod
+    def _build_devices_from_ha_only(
+        ha_devices_by_ieee: dict[str, dict[str, Any]],
+        ha_entities_by_dev: dict[str, list[PivotEntity]],
+    ) -> list[PivotDevice]:
+        devices: list[PivotDevice] = []
+        for ieee_norm, ha_dev in ha_devices_by_ieee.items():
+            dev_id = ha_dev.get("id", ieee_norm)
+            devices.append(
+                PivotDevice(
+                    internal_id=str(dev_id),
+                    ieee_address=ieee_norm,
+                    manufacturer=str(ha_dev.get("manufacturer") or "Unknown"),
+                    model=str(ha_dev.get("model") or "Unknown"),
+                    sw_version=ha_dev.get("sw_version"),
+                    original_name=ha_dev.get("name"),
+                    custom_name=ha_dev.get("name_by_user"),
+                    area_name=ha_dev.get("area_name"),
+                    source_domain=STACK_ZHA,
+                    entities=ha_entities_by_dev.get(dev_id, []),
+                )
+            )
+        return devices
 
     def _read_ha_registries_for_zha(
         self,
@@ -414,13 +526,14 @@ class ZHAConnector(BaseRadioConnector):
             )
 
             # Upsert devices and node descriptors
+            nd_cols = await _table_columns(db, f"node_descriptors_{ver}")
             for node in network.devices_network_table:
                 nwk_int = int(node.nwk_address, 16)
                 await db.execute(
                     f"INSERT OR REPLACE INTO devices_{ver} (ieee, nwk, status) VALUES (?, ?, ?)",
                     (node.ieee_address, nwk_int, 2),
                 )
-                if node.node_descriptor:
+                if node.node_descriptor and "value" in nd_cols:
                     nd_bytes = bytes.fromhex(node.node_descriptor)
                     await db.execute(
                         f"INSERT OR REPLACE INTO node_descriptors_{ver} (ieee, value) VALUES (?, ?)",
@@ -455,21 +568,27 @@ class ZHAConnector(BaseRadioConnector):
                     status INTEGER,
                     PRIMARY KEY (ieee, endpoint_id)
                 );
-                CREATE TABLE IF NOT EXISTS clusters_v13 (
+                CREATE TABLE IF NOT EXISTS in_clusters_v13 (
                     ieee TEXT,
                     endpoint_id INTEGER,
-                    cluster_type INTEGER,
                     cluster INTEGER,
-                    PRIMARY KEY (ieee, endpoint_id, cluster_type, cluster)
+                    PRIMARY KEY (ieee, endpoint_id, cluster)
+                );
+                CREATE TABLE IF NOT EXISTS out_clusters_v13 (
+                    ieee TEXT,
+                    endpoint_id INTEGER,
+                    cluster INTEGER,
+                    PRIMARY KEY (ieee, endpoint_id, cluster)
                 );
                 CREATE TABLE IF NOT EXISTS attributes_cache_v13 (
                     ieee TEXT,
                     endpoint_id INTEGER,
-                    cluster INTEGER,
-                    attrid INTEGER,
+                    cluster_type INTEGER,
+                    cluster_id INTEGER,
+                    attr_id INTEGER,
                     value BLOB,
-                    last_updated REAL,
-                    PRIMARY KEY (ieee, endpoint_id, cluster, attrid)
+                    timestamp REAL,
+                    PRIMARY KEY (ieee, endpoint_id, cluster_type, cluster_id, attr_id)
                 );
                 CREATE TABLE IF NOT EXISTS node_descriptors_v13 (
                     ieee TEXT PRIMARY KEY,
@@ -496,6 +615,12 @@ class ZHAConnector(BaseRadioConnector):
         try:
             ver = await self._detect_schema_suffix(db)
             now_ts = datetime.now(UTC).timestamp()
+            attr_cols = await _table_columns(db, f"attributes_cache_{ver}")
+            has_v13_attrs = {"cluster_type", "cluster_id", "attr_id"}.issubset(attr_cols)
+            has_in_clusters = await _table_exists(db, f"in_clusters_{ver}")
+            has_out_clusters = await _table_exists(db, f"out_clusters_{ver}")
+            has_legacy_clusters = await _table_exists(db, f"clusters_{ver}")
+
             for dev in devices:
                 if not dev.ieee_address:
                     continue
@@ -510,18 +635,34 @@ class ZHAConnector(BaseRadioConnector):
                     (dev.ieee_address, nwk_int, 2),
                 )
                 # Populate Basic cluster manufacturer & model
-                await db.execute(
-                    f"INSERT OR REPLACE INTO attributes_cache_{ver} "
-                    "(ieee, endpoint_id, cluster, attrid, value, last_updated) "
-                    "VALUES (?, 1, 0, 4, ?, ?)",
-                    (dev.ieee_address, dev.manufacturer, now_ts),
-                )
-                await db.execute(
-                    f"INSERT OR REPLACE INTO attributes_cache_{ver} "
-                    "(ieee, endpoint_id, cluster, attrid, value, last_updated) "
-                    "VALUES (?, 1, 0, 5, ?, ?)",
-                    (dev.ieee_address, dev.model, now_ts),
-                )
+                if has_v13_attrs:
+                    ts_col = "timestamp" if "timestamp" in attr_cols else "last_updated"
+                    await db.execute(
+                        f"INSERT OR REPLACE INTO attributes_cache_{ver} "
+                        f"(ieee, endpoint_id, cluster_type, cluster_id, attr_id, value, {ts_col}) "
+                        "VALUES (?, 1, 0, 0, 4, ?, ?)",
+                        (dev.ieee_address, dev.manufacturer, now_ts),
+                    )
+                    await db.execute(
+                        f"INSERT OR REPLACE INTO attributes_cache_{ver} "
+                        f"(ieee, endpoint_id, cluster_type, cluster_id, attr_id, value, {ts_col}) "
+                        "VALUES (?, 1, 0, 0, 5, ?, ?)",
+                        (dev.ieee_address, dev.model, now_ts),
+                    )
+                elif {"cluster", "attrid"}.issubset(attr_cols):
+                    await db.execute(
+                        f"INSERT OR REPLACE INTO attributes_cache_{ver} "
+                        "(ieee, endpoint_id, cluster, attrid, value, last_updated) "
+                        "VALUES (?, 1, 0, 4, ?, ?)",
+                        (dev.ieee_address, dev.manufacturer, now_ts),
+                    )
+                    await db.execute(
+                        f"INSERT OR REPLACE INTO attributes_cache_{ver} "
+                        "(ieee, endpoint_id, cluster, attrid, value, last_updated) "
+                        "VALUES (?, 1, 0, 5, ?, ?)",
+                        (dev.ieee_address, dev.model, now_ts),
+                    )
+
                 if dev.quirk_spec and dev.quirk_spec.endpoints:
                     for ep_id, clusters in dev.quirk_spec.endpoints.items():
                         await db.execute(
@@ -531,17 +672,31 @@ class ZHAConnector(BaseRadioConnector):
                             (dev.ieee_address, int(ep_id)),
                         )
                         for cid in clusters.get("in_clusters", []):
-                            await db.execute(
-                                f"INSERT OR IGNORE INTO clusters_{ver} "
-                                "(ieee, endpoint_id, cluster_type, cluster) VALUES (?, ?, 0, ?)",
-                                (dev.ieee_address, int(ep_id), int(cid)),
-                            )
+                            if has_in_clusters:
+                                await db.execute(
+                                    f"INSERT OR IGNORE INTO in_clusters_{ver} "
+                                    "(ieee, endpoint_id, cluster) VALUES (?, ?, ?)",
+                                    (dev.ieee_address, int(ep_id), int(cid)),
+                                )
+                            elif has_legacy_clusters:
+                                await db.execute(
+                                    f"INSERT OR IGNORE INTO clusters_{ver} "
+                                    "(ieee, endpoint_id, cluster_type, cluster) VALUES (?, ?, 0, ?)",
+                                    (dev.ieee_address, int(ep_id), int(cid)),
+                                )
                         for cid in clusters.get("out_clusters", []):
-                            await db.execute(
-                                f"INSERT OR IGNORE INTO clusters_{ver} "
-                                "(ieee, endpoint_id, cluster_type, cluster) VALUES (?, ?, 1, ?)",
-                                (dev.ieee_address, int(ep_id), int(cid)),
-                            )
+                            if has_out_clusters:
+                                await db.execute(
+                                    f"INSERT OR IGNORE INTO out_clusters_{ver} "
+                                    "(ieee, endpoint_id, cluster) VALUES (?, ?, ?)",
+                                    (dev.ieee_address, int(ep_id), int(cid)),
+                                )
+                            elif has_legacy_clusters:
+                                await db.execute(
+                                    f"INSERT OR IGNORE INTO clusters_{ver} "
+                                    "(ieee, endpoint_id, cluster_type, cluster) VALUES (?, ?, 1, ?)",
+                                    (dev.ieee_address, int(ep_id), int(cid)),
+                                )
             await db.commit()
         finally:
             await db.close()
@@ -569,3 +724,22 @@ def _find_basic_attr(
                 return value.decode("utf-8", errors="ignore").strip("\x00")
             return value
     return None
+
+
+async def _table_exists(db: Any, table_name: str) -> bool:
+    """Return True if `table_name` exists in SQLite database."""
+    async with db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ) as cursor:
+        row = await cursor.fetchone()
+    return row is not None
+
+
+async def _table_columns(db: Any, table_name: str) -> set[str]:
+    """Return set of column names for `table_name` via PRAGMA table_info."""
+    if not await _table_exists(db, table_name):
+        return set()
+    async with db.execute(f"PRAGMA table_info({table_name})") as cursor:
+        rows = await cursor.fetchall()
+    return {str(r[1]) for r in rows}
