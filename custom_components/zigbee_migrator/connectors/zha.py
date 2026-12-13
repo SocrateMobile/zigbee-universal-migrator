@@ -89,16 +89,20 @@ class ZHAConnector(BaseRadioConnector):
         return getattr(zha_data, "gateway", None)
 
     async def _detect_schema_suffix(self, db: Any) -> str:
-        """Detect v13 vs v12 table suffix in zigbee.db."""
+        """Detect highest devices_vXX table suffix in zigbee.db (v11..v15+)."""
         async with db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'devices_v%'"
         ) as cursor:
             rows = await cursor.fetchall()
-        names = {r[0] for r in rows}
-        for ver in ("v13", "v12", "v11"):
-            if f"devices_{ver}" in names:
-                return ver
-        raise ConnectorError("No supported devices_v11/v12/v13 table found in zigbee.db")
+        versions: list[tuple[int, str]] = []
+        for (name,) in rows:
+            suffix = str(name).replace("devices_", "", 1)
+            if suffix.startswith("v") and suffix[1:].isdigit():
+                versions.append((int(suffix[1:]), suffix))
+        if versions:
+            versions.sort(reverse=True)
+            return versions[0][1]
+        raise ConnectorError("No supported devices_vXX table found in zigbee.db")
 
     async def _open_aiosqlite(self) -> Any:
         try:
@@ -222,13 +226,15 @@ class ZHAConnector(BaseRadioConnector):
             ha_devices_by_ieee, ha_entities_by_dev = self._read_ha_registries_for_zha()
 
             devices: list[PivotDevice] = []
+            seen_ieees: set[str] = set()
             async with db.execute(
                 f"SELECT ieee, nwk, status FROM devices_{ver}"
             ) as cursor:
                 async for ieee, nwk, _status in cursor:
                     ieee_norm = normalize_ieee(str(ieee))
-                    if nwk == 0:
+                    if nwk in (0, "0", "0000", "0x0000"):
                         continue  # Skip coordinator
+                    seen_ieees.add(ieee_norm)
 
                     dev_attrs = attrs_by_ieee.get(ieee_norm, {})
                     manuf = _find_basic_attr(dev_attrs, 0x0004) or "Unknown"
@@ -271,6 +277,26 @@ class ZHAConnector(BaseRadioConnector):
                             extra_metadata={"nwk": nwk},
                         )
                     )
+
+            # Fallback: include any ZHA devices present in HA registry not found in zigbee.db
+            for ieee_norm, ha_dev in ha_devices_by_ieee.items():
+                if ieee_norm in seen_ieees:
+                    continue
+                dev_id = ha_dev.get("id", ieee_norm)
+                devices.append(
+                    PivotDevice(
+                        internal_id=str(dev_id),
+                        ieee_address=ieee_norm,
+                        manufacturer=str(ha_dev.get("manufacturer") or "Unknown"),
+                        model=str(ha_dev.get("model") or "Unknown"),
+                        sw_version=ha_dev.get("sw_version"),
+                        original_name=ha_dev.get("name"),
+                        custom_name=ha_dev.get("name_by_user"),
+                        area_name=ha_dev.get("area_name"),
+                        source_domain=STACK_ZHA,
+                        entities=ha_entities_by_dev.get(dev_id, []),
+                    )
+                )
             return devices
         finally:
             await db.close()

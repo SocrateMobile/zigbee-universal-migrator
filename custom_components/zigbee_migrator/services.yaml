@@ -148,7 +148,7 @@ generate_quirk:
         text:
     role_assignments:
       name: DataPoint Role Assignments
-      description: Mapping of Tuya DP ID to HA role (e.g., {"1": "presence", "104": "illuminance"}).
+      description: 'Mapping of Tuya DP ID to HA role (e.g., {"1": "presence", "104": "illuminance"}).'
       selector:
         object:
 

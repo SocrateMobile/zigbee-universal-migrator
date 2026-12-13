@@ -202,7 +202,9 @@ def _extract_hub_specific_metadata(
                 dps.append(ent.unique_id.rsplit("_", 1)[-1])
         extra["tuya_dps_detected"] = sorted(set(dps))
         if hass is not None:
-            for entry_id in dev.config_entries:
+            primary_id = getattr(dev, "config_entry_id", None)
+            entry_ids = (primary_id,) if primary_id is not None else getattr(dev, "config_entries", ())
+            for entry_id in entry_ids:
                 entry = hass.config_entries.async_get_entry(entry_id)
                 if entry and entry.data:
                     if "dps_strings" in entry.data:

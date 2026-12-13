@@ -89,10 +89,15 @@ class NetworkKey:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NetworkKey:
+        raw_key = data["key"]
+        if isinstance(raw_key, (bytes, bytearray, list)):
+            key_hex = bytes(raw_key).hex()
+        else:
+            key_hex = str(raw_key)
         return cls(
-            key=normalize_hex_key(str(data["key"]), 16),
-            sequence_number=int(data.get("sequence_number", 0)),
-            frame_counter=int(data.get("frame_counter", 0)),
+            key=normalize_hex_key(key_hex, 16),
+            sequence_number=int(data.get("sequence_number", data.get("seq", 0))),
+            frame_counter=int(data.get("frame_counter", data.get("tx_counter", 0))),
         )
 
 
@@ -311,7 +316,71 @@ class PivotNetwork:
     def from_open_zigbee_backup(
         cls, data: dict[str, Any], source_stack: str = "open_backup"
     ) -> PivotNetwork:
-        """Parse official Open ZigBee Coordinator Backup Format v1 JSON."""
+        """Parse Open ZigBee Coordinator Backup v1 OR zigpy NetworkBackup.as_dict()."""
+        if "network_info" in data and "node_info" in data:
+            net_info = data["network_info"]
+            node_info = data["node_info"]
+            coord_ieee = normalize_ieee(str(node_info["ieee"]))
+            pan_id = normalize_pan_id(net_info["pan_id"])
+            ext_pan_id = normalize_ieee(str(net_info["extended_pan_id"]))
+            channel = int(net_info["channel"])
+            nwk_key = NetworkKey.from_dict(net_info["network_key"])
+            nwk_update_id = int(net_info.get("nwk_update_id", 0))
+            security_level = int(net_info.get("security_level", 5))
+
+            tc_raw = net_info.get("tc_link_key")
+            tc_key = (
+                TrustCenterLinkKey(
+                    key=normalize_hex_key(
+                        bytes(tc_raw["key"]).hex()
+                        if isinstance(tc_raw["key"], (bytes, bytearray, list))
+                        else str(tc_raw["key"]),
+                        16,
+                    ),
+                    partner_ieee=normalize_ieee(
+                        str(tc_raw.get("partner_ieee", coord_ieee))
+                    ),
+                    tx_counter=int(tc_raw.get("tx_counter", 0)),
+                    rx_counter=int(tc_raw.get("rx_counter", 0)),
+                )
+                if tc_raw
+                else None
+            )
+            nodes: list[PivotNetworkNode] = []
+            for entry in net_info.get("key_table", []):
+                partner = entry.get("partner_ieee")
+                if not partner:
+                    continue
+                lk_val = entry.get("key")
+                lk_hex = (
+                    bytes(lk_val).hex()
+                    if isinstance(lk_val, (bytes, bytearray, list))
+                    else (str(lk_val) if lk_val else None)
+                )
+                nodes.append(
+                    PivotNetworkNode(
+                        ieee_address=normalize_ieee(str(partner)),
+                        nwk_address="fffe",
+                        link_key=normalize_hex_key(lk_hex, 16) if lk_hex else None,
+                    )
+                )
+            metadata = NetworkMetadata(
+                source_stack=source_stack,
+                timestamp=str(data.get("backup_time", datetime.now(UTC).isoformat())),
+            )
+            return cls(
+                metadata=metadata,
+                coordinator_ieee=coord_ieee,
+                pan_id=pan_id,
+                extended_pan_id=ext_pan_id,
+                channel=channel,
+                network_key=nwk_key,
+                tc_link_key=tc_key,
+                devices_network_table=nodes,
+                nwk_update_id=nwk_update_id,
+                security_level=security_level,
+            )
+
         meta_raw = data.get("metadata", {})
         metadata = NetworkMetadata(
             format=str(meta_raw.get("format", OPEN_ZIGBEE_BACKUP_FORMAT)),
@@ -337,7 +406,7 @@ class PivotNetwork:
             if tc_raw
             else None
         )
-        nodes: list[PivotNetworkNode] = []
+        nodes = []
         for dev in data.get("devices", []):
             lk_raw = dev.get("link_key")
             lk_str = lk_raw.get("key") if isinstance(lk_raw, dict) else lk_raw

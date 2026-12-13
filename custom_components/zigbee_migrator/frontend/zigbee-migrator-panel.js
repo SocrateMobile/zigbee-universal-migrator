@@ -1468,8 +1468,14 @@ class ZigbeeMigratorPanel extends HTMLElement {
       btn.addEventListener("click", () => this._wizardSelectTarget(btn.getAttribute("data-wtgt")));
     });
     r.querySelectorAll("[data-wscope]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         this._wizardScope = btn.getAttribute("data-wscope") || "all";
+        if (this._wizardScope === "partial" && this._wizardSourceDevices.length === 0) {
+          this._busy = true;
+          this._render();
+          await this._wizardLoadSourceDevices();
+          this._busy = false;
+        }
         this._render();
       });
     });
