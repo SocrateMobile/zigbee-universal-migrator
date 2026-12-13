@@ -17,6 +17,7 @@ from ..connectors import (
     ConnectorError,
     DeconzConnector,
     ExternalBoxImporter,
+    ProprietaryHubConnector,
     Z2MConnector,
     ZHAConnector,
     ZiGateConnector,
@@ -253,20 +254,11 @@ class ETLOrchestrator:
 
             if auto_generate_quirks:
                 self._emit_progress("quirks", "Generating custom quirks/converters", 80)
-                for dev in devices:
-                    if dev.quirk_spec and (
-                        dev.quirk_spec.uses_tuya_ef00 or dev.quirk_spec.data_points
-                    ):
-                        if target_stack == STACK_ZHA:
-                            path = await self._quirk_gen.async_generate_zha_quirk(
-                                dev.quirk_spec
-                            )
-                            generated_quirks.append(str(path))
-                        elif target_stack == STACK_Z2M:
-                            path = await self._quirk_gen.async_generate_z2m_converter(
-                                dev.quirk_spec
-                            )
-                            generated_quirks.append(str(path))
+                gen_files, q_warnings = await self._generate_quirks_for_devices(
+                    devices, target_stack
+                )
+                generated_quirks.extend(gen_files)
+                warnings.extend(q_warnings)
 
             self._emit_progress("start_target", f"Starting {target_stack}", 88)
             await tgt_connector.start_service()
@@ -302,3 +294,75 @@ class ETLOrchestrator:
                 errors=[str(err)],
                 warnings=warnings,
             )
+
+    async def _generate_quirks_for_devices(
+        self, devices: list[PivotDevice], target_stack: str
+    ) -> tuple[list[str], list[str]]:
+        """Generate ZHA Quirks v2 or Z2M External Converters for devices that need them."""
+        generated: list[str] = []
+        warnings: list[str] = []
+        for dev in devices:
+            if not dev.quirk_spec or not (
+                dev.quirk_spec.uses_tuya_ef00 or dev.quirk_spec.data_points
+            ):
+                continue
+            if target_stack == STACK_ZHA:
+                path = await self._quirk_gen.async_generate_zha_quirk(dev.quirk_spec)
+                generated.append(str(path))
+            elif target_stack == STACK_Z2M:
+                path = await self._quirk_gen.async_generate_z2m_converter(dev.quirk_spec)
+                generated.append(str(path))
+            elif target_stack == STACK_DECONZ:
+                warnings.append(
+                    f"Appareil {dev.manufacturer} {dev.model} (Tuya 0xEF00) : "
+                    "un fichier DDF deCONZ manuel peut être requis."
+                )
+        return (generated, warnings)
+
+    async def async_prepare_conversions(
+        self,
+        source_stack: str,
+        target_stack: str,
+        external_archive_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Step 4 of Guided Mode: analyze source devices & generate target quirks/converters."""
+        if source_stack == target_stack:
+            raise ConnectorError(
+                f"La pile source et la pile cible ne peuvent pas être identiques ({source_stack})."
+            )
+
+        devices: list[PivotDevice] = []
+        mode = "radio_etl"
+
+        if source_stack in (
+            STACK_JEEDOM_ZIGBEE,
+            STACK_JEEDOM_Z2M,
+            STACK_DOMOTICZ,
+            STACK_IOBROKER,
+        ):
+            if external_archive_path is None:
+                raise ConnectorError("Chemin d'archive externe requis pour cet import.")
+            importer = ExternalBoxImporter(
+                self._hass, source_stack, external_archive_path, self._config_dir
+            )
+            devices = await importer.extract_devices()
+        elif source_stack in (STACK_ZHA, STACK_Z2M, STACK_DECONZ, STACK_ZIGATE):
+            conn = self.get_radio_connector(source_stack)
+            devices = await conn.extract_devices()
+        else:
+            mode = "proprietary_guided_pairing"
+            hub_conn = ProprietaryHubConnector(self._hass, domains=[source_stack])
+            devices = await hub_conn.extract_devices()
+
+        generated_files, warnings = await self._generate_quirks_for_devices(
+            devices, target_stack
+        )
+        return {
+            "source_stack": source_stack,
+            "target_stack": target_stack,
+            "mode": mode,
+            "devices_analyzed": len(devices),
+            "generated_files": generated_files,
+            "native_devices_count": max(0, len(devices) - len(generated_files)),
+            "warnings": warnings,
+        }

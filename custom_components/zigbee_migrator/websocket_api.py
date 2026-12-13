@@ -39,6 +39,9 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_dp_sniffer_start)
     websocket_api.async_register_command(hass, ws_generate_quirk)
     websocket_api.async_register_command(hass, ws_rollback)
+    websocket_api.async_register_command(hass, ws_wizard_snapshot)
+    websocket_api.async_register_command(hass, ws_wizard_prepare_conversions)
+    websocket_api.async_register_command(hass, ws_system_restart)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "zigbee_migrator/audit"})
@@ -60,6 +63,10 @@ async def ws_audit(
 
     hub_conn = ProprietaryHubConnector(hass)
     hub_devices = await hub_conn.extract_devices()
+    proprietary_domains: dict[str, int] = {}
+    for dev in hub_devices:
+        dom = dev.source_domain or "unknown"
+        proprietary_domains[dom] = proprietary_domains.get(dom, 0) + 1
     snapshots = await backup_mgr.async_list_snapshots()
 
     connection.send_result(
@@ -68,6 +75,7 @@ async def ws_audit(
             "coordinators": [c.to_dict() for c in coordinators],
             "available_stacks": stacks,
             "proprietary_devices_count": len(hub_devices),
+            "proprietary_domains": proprietary_domains,
             "proprietary_devices": [d.to_dict() for d in hub_devices],
             "snapshots": snapshots,
         },
@@ -352,3 +360,79 @@ async def ws_rollback(
     backup_mgr: BackupManager = _get_runtime(hass)["backup_manager"]
     restored = await backup_mgr.async_rollback(Path(msg["snapshot_path"]))
     connection.send_result(msg["id"], {"restored_files": restored})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "zigbee_migrator/wizard/snapshot"}
+)
+@websocket_api.async_response
+async def ws_wizard_snapshot(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Step 1 of Guided Mode: create a pre-migration server snapshot."""
+    backup_mgr: BackupManager = _get_runtime(hass)["backup_manager"]
+    snap_dir = await backup_mgr.async_create_snapshot("guided_wizard")
+    snapshots = await backup_mgr.async_list_snapshots()
+    latest = snapshots[0] if snapshots else {}
+    connection.send_result(
+        msg["id"],
+        {
+            "snapshot_path": str(snap_dir),
+            "created_at": latest.get("created_at"),
+            "file_count": latest.get("file_count", 0),
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "zigbee_migrator/wizard/prepare_conversions",
+        vol.Required("source_stack"): str,
+        vol.Required("target_stack"): str,
+        vol.Optional("external_archive_path"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_wizard_prepare_conversions(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Step 4 of Guided Mode: generate Quirks v2 / Z2M Converters for the selected pair."""
+    orchestrator: ETLOrchestrator = _get_runtime(hass)["orchestrator"]
+    ext_path = (
+        Path(msg["external_archive_path"])
+        if msg.get("external_archive_path")
+        else None
+    )
+    try:
+        res = await orchestrator.async_prepare_conversions(
+            source_stack=msg["source_stack"],
+            target_stack=msg["target_stack"],
+            external_archive_path=ext_path,
+        )
+    except Exception as err:
+        connection.send_error(msg["id"], "conversion_failed", str(err))
+        return
+    connection.send_result(msg["id"], res)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "zigbee_migrator/system/restart"}
+)
+@websocket_api.async_response
+async def ws_system_restart(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Step 6 of Guided Mode: restart Home Assistant (admin only)."""
+    if connection.user is not None and not connection.user.is_admin:
+        connection.send_error(
+            msg["id"], "unauthorized", "Droits administrateur requis pour redémarrer."
+        )
+        return
+    await hass.services.async_call("homeassistant", "restart", blocking=False)
+    connection.send_result(msg["id"], {"restarting": True})
