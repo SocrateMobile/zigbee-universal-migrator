@@ -159,8 +159,9 @@ class ETLOrchestrator:
         auto_generate_quirks: bool = True,
         remap_entities: bool = True,
         external_archive_path: Path | None = None,
+        selected_device_ids: list[str] | None = None,
     ) -> MigrationReport:
-        """Perform a full local stack-to-stack migration (e.g., ZHA <-> Z2M <-> deCONZ)."""
+        """Perform a full or partial local stack-to-stack migration."""
         self._emit_progress("backup", "Creating pre-migration snapshot", 5)
         snapshot_dir = await self._backup_mgr.async_create_snapshot(
             label=f"{source_stack}_to_{target_stack}"
@@ -191,6 +192,16 @@ class ETLOrchestrator:
                 await src_connector.stop_service()
                 network = await src_connector.extract_network()
                 devices = await src_connector.extract_devices()
+
+            if selected_device_ids is not None:
+                devices = self._filter_devices(devices, selected_device_ids)
+                if network is not None:
+                    selected_ieees = {d.ieee_address for d in devices if d.ieee_address}
+                    network.devices_network_table = [
+                        n
+                        for n in network.devices_network_table
+                        if n.is_coordinator or n.ieee_address in selected_ieees
+                    ]
 
             return await self._execute_injection_pipeline(
                 source_stack=source_stack,
@@ -319,21 +330,27 @@ class ETLOrchestrator:
                 )
         return (generated, warnings)
 
-    async def async_prepare_conversions(
+    @staticmethod
+    def _filter_devices(
+        devices: list[PivotDevice], selected_device_ids: list[str] | None
+    ) -> list[PivotDevice]:
+        """Filter devices by `internal_id` or `ieee_address` when partial selection is active."""
+        if selected_device_ids is None:
+            return devices
+        wanted = {str(x).strip().lower() for x in selected_device_ids}
+        return [
+            d
+            for d in devices
+            if d.internal_id.strip().lower() in wanted
+            or (d.ieee_address and d.ieee_address.strip().lower() in wanted)
+        ]
+
+    async def async_list_source_devices(
         self,
         source_stack: str,
-        target_stack: str,
         external_archive_path: Path | None = None,
-    ) -> dict[str, Any]:
-        """Step 4 of Guided Mode: analyze source devices & generate target quirks/converters."""
-        if source_stack == target_stack:
-            raise ConnectorError(
-                f"La pile source et la pile cible ne peuvent pas être identiques ({source_stack})."
-            )
-
-        devices: list[PivotDevice] = []
-        mode = "radio_etl"
-
+    ) -> list[PivotDevice]:
+        """Extract source devices without stopping services for preview/partial selection."""
         if source_stack in (
             STACK_JEEDOM_ZIGBEE,
             STACK_JEEDOM_Z2M,
@@ -345,14 +362,45 @@ class ETLOrchestrator:
             importer = ExternalBoxImporter(
                 self._hass, source_stack, external_archive_path, self._config_dir
             )
-            devices = await importer.extract_devices()
-        elif source_stack in (STACK_ZHA, STACK_Z2M, STACK_DECONZ, STACK_ZIGATE):
+            return await importer.extract_devices()
+        if source_stack in (STACK_ZHA, STACK_Z2M, STACK_DECONZ, STACK_ZIGATE):
             conn = self.get_radio_connector(source_stack)
-            devices = await conn.extract_devices()
-        else:
-            mode = "proprietary_guided_pairing"
-            hub_conn = ProprietaryHubConnector(self._hass, domains=[source_stack])
-            devices = await hub_conn.extract_devices()
+            return await conn.extract_devices()
+        hub_conn = ProprietaryHubConnector(self._hass, domains=[source_stack])
+        return await hub_conn.extract_devices()
+
+    async def async_prepare_conversions(
+        self,
+        source_stack: str,
+        target_stack: str,
+        external_archive_path: Path | None = None,
+        selected_device_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Step 4 of Guided Mode: analyze source devices & generate target quirks/converters."""
+        if source_stack == target_stack:
+            raise ConnectorError(
+                f"La pile source et la pile cible ne peuvent pas être identiques ({source_stack})."
+            )
+
+        mode = (
+            "radio_etl"
+            if source_stack
+            in (
+                STACK_JEEDOM_ZIGBEE,
+                STACK_JEEDOM_Z2M,
+                STACK_DOMOTICZ,
+                STACK_IOBROKER,
+                STACK_ZHA,
+                STACK_Z2M,
+                STACK_DECONZ,
+                STACK_ZIGATE,
+            )
+            else "proprietary_guided_pairing"
+        )
+        devices = await self.async_list_source_devices(
+            source_stack, external_archive_path
+        )
+        devices = self._filter_devices(devices, selected_device_ids)
 
         generated_files, warnings = await self._generate_quirks_for_devices(
             devices, target_stack

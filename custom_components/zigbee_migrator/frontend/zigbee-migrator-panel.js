@@ -71,6 +71,10 @@ class ZigbeeMigratorPanel extends HTMLElement {
     this._wizardConversionResult = null;
     this._wizardMigrationReport = null;
     this._wizardRestarting = false;
+    this._wizardScope = "all"; // "all" | "partial"
+    this._wizardSourceDevices = [];
+    this._wizardSelectedIds = new Set();
+    this._wizardSearch = "";
   }
 
   set hass(hass) {
@@ -865,6 +869,22 @@ class ZigbeeMigratorPanel extends HTMLElement {
           background: rgba(22, 27, 34, 0.8); border: 1px solid rgba(255, 255, 255, 0.1);
         }
         .w-choice-card.selected { border-color: var(--accent); background: rgba(56, 189, 248, 0.12); }
+        .device-badges { display: flex; flex-wrap: wrap; gap: 8px; max-height: 320px; overflow-y: auto; }
+        .device-badge {
+          display: inline-flex; align-items: center; gap: 8px; text-align: left;
+          padding: 7px 12px; border-radius: 999px; font-size: 12px;
+          background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.14);
+          color: #e6edf3;
+        }
+        .device-badge.selected {
+          border-color: var(--accent); background: rgba(56, 189, 248, 0.18); color: #f0f6fc;
+        }
+        .badge-check {
+          display: inline-flex; align-items: center; justify-content: center;
+          width: 18px; height: 18px; border-radius: 999px; font-size: 11px; font-weight: 700;
+          background: rgba(255, 255, 255, 0.1);
+        }
+        .device-badge.selected .badge-check { background: var(--accent); color: #0d1117; }
       </style>
 
       <div class="ha-header ${this._narrow ? "force-show" : ""}">
@@ -1002,10 +1022,55 @@ class ZigbeeMigratorPanel extends HTMLElement {
     this._wizardSourceKind = kind;
     this._wizardTarget = null;
     this._diff = null;
+    this._wizardScope = "all";
+    this._wizardSourceDevices = [];
+    this._wizardSelectedIds = new Set();
+    this._wizardSearch = "";
     this._wizardConversionResult = null;
     this._wizardMigrationReport = null;
     this._wizardStep = 3;
     this._render();
+  }
+
+  async _wizardLoadSourceDevices() {
+    try {
+      const res = await this._ws("zigbee_migrator/wizard/source_devices", {
+        source_stack: this._wizardSource,
+        ...(this._extArchivePath ? { external_archive_path: this._extArchivePath } : {}),
+      });
+      this._wizardSourceDevices = res.devices || [];
+    } catch (err) {
+      this._showToast(`Chargement des appareils : ${err?.message || err}`);
+      this._wizardSourceDevices = [];
+    }
+  }
+
+  _wizardMatchesSearch(dev, q) {
+    if (!q) return true;
+    const hay = [
+      dev.custom_name,
+      dev.original_name,
+      dev.internal_id,
+      dev.ieee_address,
+      dev.manufacturer,
+      dev.model,
+      dev.area_name,
+      ...(dev.entities || []).flatMap((e) => [e.old_entity_id, e.unique_id]),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  }
+
+  _wizardFilteredDevices() {
+    const q = (this._wizardSearch || "").trim().toLowerCase();
+    return this._wizardSourceDevices.filter((d) => this._wizardMatchesSearch(d, q));
+  }
+
+  _wizardSelectedPayload() {
+    if (this._wizardScope !== "partial") return {};
+    return { selected_device_ids: Array.from(this._wizardSelectedIds) };
   }
 
   async _wizardSelectTarget(tgt) {
@@ -1015,24 +1080,29 @@ class ZigbeeMigratorPanel extends HTMLElement {
     }
     this._wizardTarget = tgt;
     this._diff = null;
-    if (this._wizardSourceKind === "radio") {
-      this._busy = true;
-      this._render();
-      try {
+    this._busy = true;
+    this._render();
+    try {
+      await this._wizardLoadSourceDevices();
+      if (this._wizardSourceKind === "radio") {
         this._diff = await this._ws("zigbee_migrator/diff", {
           source_stack: this._wizardSource,
           target_stack: this._wizardTarget,
         });
-      } catch (err) {
-        this._showToast(`Pré-contrôle : ${err?.message || err}`);
-      } finally {
-        this._busy = false;
       }
+    } catch (err) {
+      this._showToast(`Pré-contrôle : ${err?.message || err}`);
+    } finally {
+      this._busy = false;
+      this._render();
     }
-    this._render();
   }
 
   async _wizardRunConversions() {
+    if (this._wizardScope === "partial" && this._wizardSelectedIds.size === 0) {
+      this._showToast("Sélectionnez au moins un appareil à migrer.");
+      return;
+    }
     this._wizardStep = 4;
     this._wizardConversionResult = null;
     this._busy = true;
@@ -1042,6 +1112,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
         source_stack: this._wizardSource,
         target_stack: this._wizardTarget,
         ...(this._extArchivePath ? { external_archive_path: this._extArchivePath } : {}),
+        ...this._wizardSelectedPayload(),
       });
       this._showToast("Analyse et conversion des Quirks/Converters terminées.");
     } catch (err) {
@@ -1062,6 +1133,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
         this._pairingState = await this._ws("zigbee_migrator/pairing/start", {
           target_stack: this._wizardTarget,
           domains: [this._wizardSource],
+          ...this._wizardSelectedPayload(),
         });
         this._pairingCandidates = [];
         this._showToast("Session de ré-appairage guidé démarrée.");
@@ -1073,6 +1145,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
           auto_generate_quirks: false,
           remap_entities: true,
           ...(this._extArchivePath ? { external_archive_path: this._extArchivePath } : {}),
+          ...this._wizardSelectedPayload(),
         });
         if (this._wizardMigrationReport?.success) {
           this._showToast("Migration exécutée avec succès !");
@@ -1207,6 +1280,11 @@ class ZigbeeMigratorPanel extends HTMLElement {
         ["zigbee2mqtt", "Zigbee2MQTT", "Add-on / MQTT + modernExtend"],
         ["deconz", "deCONZ / Dresden", "Phoscon / zll.db"],
       ];
+      const canProceedStep3 =
+        Boolean(this._wizardTarget) &&
+        !this._busy &&
+        (this._wizardScope === "all" || this._wizardSelectedIds.size > 0);
+
       content = `
         <div class="card">
           <h2 style="margin:0 0 8px;">Étape 3/6 — Sélectionnez l'intégration de destination</h2>
@@ -1228,9 +1306,38 @@ class ZigbeeMigratorPanel extends HTMLElement {
               ${(this._diff.hardware_compatibility?.warnings || []).map((w) => `<div style="margin-top:6px;color:#fbbf24;font-size:12px;">⚠ ${_escapeHtml(w)}</div>`).join("")}
             </div>
           ` : ""}
+
+          ${this._wizardTarget ? `
+            <div style="margin-top:18px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.08);">
+              <div class="kpi-label" style="margin-bottom:8px;">Périmètre de migration (${this._wizardSourceDevices.length} appareil(s) détecté(s))</div>
+              <div class="grid" style="margin-bottom:12px;">
+                <button class="w-choice-card ${this._wizardScope === "all" ? "selected" : ""}" data-wscope="all">
+                  <strong>Tout migrer</strong>
+                  <div class="sub">Migrer l'ensemble des ${this._wizardSourceDevices.length} appareil(s)</div>
+                </button>
+                <button class="w-choice-card ${this._wizardScope === "partial" ? "selected" : ""}" data-wscope="partial">
+                  <strong>Sélection partielle</strong>
+                  <div class="sub">Choisir précisément un ou plusieurs appareils</div>
+                </button>
+              </div>
+
+              ${this._wizardScope === "partial" ? `
+                <div style="padding:14px;border-radius:12px;background:rgba(13,17,23,0.75);border:1px solid rgba(255,255,255,0.08);">
+                  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+                    <input id="w-inp-search" type="search" placeholder="Rechercher par nom, unique_id, adresse IEEE, modèle, pièce..." value="${_escapeHtml(this._wizardSearch)}" style="flex:1 1 260px;" />
+                    <button id="w-btn-sel-all">Tout sélectionner (filtrés)</button>
+                    <button id="w-btn-sel-none">Tout désélectionner</button>
+                  </div>
+                  <div id="w-sel-count" class="sub" style="margin-bottom:10px;"></div>
+                  <div id="w-badges-wrap" class="device-badges"></div>
+                </div>
+              ` : ""}
+            </div>
+          ` : ""}
+
           <div style="display:flex;gap:10px;margin-top:16px;">
             <button id="w-btn-back-3">← Retour</button>
-            <button id="w-btn-next-3" class="primary" ${!this._wizardTarget || this._busy ? "disabled" : ""}>
+            <button id="w-btn-next-3" class="primary" ${canProceedStep3 ? "" : "disabled"}>
               Convertir les Quirks & Préparer →
             </button>
           </div>
@@ -1360,6 +1467,31 @@ class ZigbeeMigratorPanel extends HTMLElement {
     r.querySelectorAll("[data-wtgt]").forEach((btn) => {
       btn.addEventListener("click", () => this._wizardSelectTarget(btn.getAttribute("data-wtgt")));
     });
+    r.querySelectorAll("[data-wscope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._wizardScope = btn.getAttribute("data-wscope") || "all";
+        this._render();
+      });
+    });
+    if (this._wizardStep === 3 && this._wizardScope === "partial") {
+      this._updateWizardDeviceBadges();
+      r.getElementById("w-inp-search")?.addEventListener("input", (e) => {
+        this._wizardSearch = e.target.value;
+        this._updateWizardDeviceBadges();
+      });
+      r.getElementById("w-btn-sel-all")?.addEventListener("click", () => {
+        for (const d of this._wizardFilteredDevices()) {
+          this._wizardSelectedIds.add(d.internal_id);
+        }
+        this._updateWizardDeviceBadges();
+        this._syncStep3ProceedButton();
+      });
+      r.getElementById("w-btn-sel-none")?.addEventListener("click", () => {
+        this._wizardSelectedIds.clear();
+        this._updateWizardDeviceBadges();
+        this._syncStep3ProceedButton();
+      });
+    }
     r.getElementById("w-btn-back-3")?.addEventListener("click", () => { this._wizardStep = 2; this._render(); });
     r.getElementById("w-btn-next-3")?.addEventListener("click", () => this._wizardRunConversions());
 
@@ -1378,6 +1510,58 @@ class ZigbeeMigratorPanel extends HTMLElement {
     r.getElementById("w-btn-finish")?.addEventListener("click", () => {
       this._wizardOpen = false;
       this._render();
+    });
+  }
+
+  _syncStep3ProceedButton() {
+    const btn = this.shadowRoot?.getElementById("w-btn-next-3");
+    if (!btn) return;
+    const canProceed =
+      Boolean(this._wizardTarget) &&
+      !this._busy &&
+      (this._wizardScope === "all" || this._wizardSelectedIds.size > 0);
+    btn.disabled = !canProceed;
+  }
+
+  _updateWizardDeviceBadges() {
+    const r = this.shadowRoot;
+    if (!r) return;
+    const wrap = r.getElementById("w-badges-wrap");
+    const countEl = r.getElementById("w-sel-count");
+    if (!wrap || !countEl) return;
+
+    const filtered = this._wizardFilteredDevices();
+    countEl.innerHTML = `<span class="pill-ok">${this._wizardSelectedIds.size}</span> / ${this._wizardSourceDevices.length} appareil(s) sélectionné(s) • ${filtered.length} affiché(s)`;
+
+    if (!filtered.length) {
+      wrap.innerHTML = '<div class="sub">Aucun appareil ne correspond à cette recherche.</div>';
+      return;
+    }
+
+    wrap.innerHTML = filtered.map((d) => {
+      const selected = this._wizardSelectedIds.has(d.internal_id);
+      const label = d.custom_name || d.original_name || d.model || d.internal_id;
+      const meta = [d.area_name, d.ieee_address || d.internal_id].filter(Boolean).join(" • ");
+      return `
+        <button type="button" class="device-badge ${selected ? "selected" : ""}" data-dev-id="${_escapeHtml(d.internal_id)}">
+          <span class="badge-check">${selected ? "✓" : "+"}</span>
+          <span>
+            <strong>${_escapeHtml(label)}</strong>
+            <span class="sub" style="display:block;font-size:11px;">${_escapeHtml(meta)}</span>
+          </span>
+        </button>
+      `;
+    }).join("");
+
+    wrap.querySelectorAll(".device-badge").forEach((b) => {
+      b.addEventListener("click", () => {
+        const id = b.getAttribute("data-dev-id");
+        if (!id) return;
+        if (this._wizardSelectedIds.has(id)) this._wizardSelectedIds.delete(id);
+        else this._wizardSelectedIds.add(id);
+        this._updateWizardDeviceBadges();
+        this._syncStep3ProceedButton();
+      });
     });
   }
 }

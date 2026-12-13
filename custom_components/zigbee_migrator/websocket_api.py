@@ -40,6 +40,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_generate_quirk)
     websocket_api.async_register_command(hass, ws_rollback)
     websocket_api.async_register_command(hass, ws_wizard_snapshot)
+    websocket_api.async_register_command(hass, ws_wizard_source_devices)
     websocket_api.async_register_command(hass, ws_wizard_prepare_conversions)
     websocket_api.async_register_command(hass, ws_system_restart)
 
@@ -128,6 +129,7 @@ async def ws_diff(
         vol.Optional("auto_generate_quirks", default=True): bool,
         vol.Optional("remap_entities", default=True): bool,
         vol.Optional("external_archive_path"): str,
+        vol.Optional("selected_device_ids"): [str],
     }
 )
 @websocket_api.async_response
@@ -136,7 +138,7 @@ async def ws_migrate(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Execute full stack-to-stack migration."""
+    """Execute full or partial stack-to-stack migration."""
     orchestrator: ETLOrchestrator = _get_runtime(hass)["orchestrator"]
     ext_path = (
         Path(msg["external_archive_path"])
@@ -150,6 +152,7 @@ async def ws_migrate(
         auto_generate_quirks=msg["auto_generate_quirks"],
         remap_entities=msg["remap_entities"],
         external_archive_path=ext_path,
+        selected_device_ids=msg.get("selected_device_ids"),
     )
     connection.send_result(msg["id"], report.to_dict())
 
@@ -213,6 +216,7 @@ async def ws_import_bundle(
         vol.Required("type"): "zigbee_migrator/pairing/start",
         vol.Optional("target_stack", default=STACK_ZHA): str,
         vol.Optional("domains"): [str],
+        vol.Optional("selected_device_ids"): [str],
     }
 )
 @websocket_api.async_response
@@ -225,6 +229,15 @@ async def ws_pairing_start(
     pairing: GuidedPairingEngine = _get_runtime(hass)["guided_pairing"]
     hub_conn = ProprietaryHubConnector(hass, domains=msg.get("domains"))
     devices = await hub_conn.extract_devices()
+    selected_ids = msg.get("selected_device_ids")
+    if selected_ids is not None:
+        wanted = {str(x).strip().lower() for x in selected_ids}
+        devices = [
+            d
+            for d in devices
+            if d.internal_id.strip().lower() in wanted
+            or (d.ieee_address and d.ieee_address.strip().lower() in wanted)
+        ]
     progress = await pairing.async_start_session(
         source_devices=devices, target_stack=msg["target_stack"]
     )
@@ -388,10 +401,45 @@ async def ws_wizard_snapshot(
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): "zigbee_migrator/wizard/source_devices",
+        vol.Required("source_stack"): str,
+        vol.Optional("external_archive_path"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_wizard_source_devices(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return all devices found in the selected source stack for partial selection."""
+    orchestrator: ETLOrchestrator = _get_runtime(hass)["orchestrator"]
+    ext_path = (
+        Path(msg["external_archive_path"])
+        if msg.get("external_archive_path")
+        else None
+    )
+    try:
+        devices = await orchestrator.async_list_source_devices(
+            source_stack=msg["source_stack"],
+            external_archive_path=ext_path,
+        )
+    except Exception as err:
+        connection.send_error(msg["id"], "list_devices_failed", str(err))
+        return
+    connection.send_result(
+        msg["id"],
+        {"devices": [d.to_dict() for d in devices]},
+    )
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): "zigbee_migrator/wizard/prepare_conversions",
         vol.Required("source_stack"): str,
         vol.Required("target_stack"): str,
         vol.Optional("external_archive_path"): str,
+        vol.Optional("selected_device_ids"): [str],
     }
 )
 @websocket_api.async_response
@@ -412,6 +460,7 @@ async def ws_wizard_prepare_conversions(
             source_stack=msg["source_stack"],
             target_stack=msg["target_stack"],
             external_archive_path=ext_path,
+            selected_device_ids=msg.get("selected_device_ids"),
         )
     except Exception as err:
         connection.send_error(msg["id"], "conversion_failed", str(err))
