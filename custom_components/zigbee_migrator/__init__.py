@@ -23,6 +23,7 @@ from .const import (
     SERVICE_REMAP_ENTITIES,
     SERVICE_START_DP_SNIFFER,
     STACK_ZHA,
+    VERSION,
 )
 from .engine import (
     ETLOrchestrator,
@@ -65,7 +66,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async_register_websocket_commands(hass)
     _async_register_services(hass, orchestrator, mapper, quirk_gen)
 
-    # Register sidebar panel if frontend component is active
+    # Register static frontend & DomoLink-style sidebar panel
+    await _async_register_frontend(hass)
+
+    _LOGGER.info("Zigbee Universal Migrator initialized")
+    return True
+
+
+async def _async_register_frontend(hass: HomeAssistant) -> None:
+    """Register static frontend assets and admin-only sidebar panel."""
+    frontend_dir = Path(__file__).resolve().parent / "frontend"
+    static_url = "/zigbee_migrator_static"
+    if frontend_dir.exists() and hasattr(hass, "http"):
+        try:
+            from homeassistant.components.http import StaticPathConfig
+
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(static_url, str(frontend_dir), cache_headers=False)]
+            )
+        except Exception as err:
+            _LOGGER.debug("Static path registration failed: %s", err)
+
     if "frontend" in hass.config.components:
         try:
             from homeassistant.components import frontend
@@ -79,17 +100,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 config={
                     "_panel_custom": {
                         "name": "zigbee-migrator-panel",
+                        "module_url": f"{static_url}/zigbee-migrator-panel.js?v={VERSION}",
                         "embed_iframe": False,
                         "trust_external": False,
                     }
                 },
                 require_admin=True,
+                update=True,
             )
         except Exception as err:
             _LOGGER.debug("Sidebar panel registration skipped: %s", err)
-
-    _LOGGER.info("Zigbee Universal Migrator initialized")
-    return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
