@@ -523,7 +523,3 @@ class Z2MConnector(BaseRadioConnector):
 
         await self._write_z2m_devices_map(cfg, cfg_devices)
         await self._write_database_lines(list(by_ieee.values()))
-
-        # Clean stale state.json entries if present
-        if await self._run_io(self._state_path.exists):
-            await self._write_json_atomic(self._state_path, {})

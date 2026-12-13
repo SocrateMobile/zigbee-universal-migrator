@@ -219,6 +219,7 @@ class ETLOrchestrator:
                 auto_generate_quirks=auto_generate_quirks,
                 remap_entities=remap_entities,
                 existing_snapshot=snapshot_dir,
+                is_partial=(selected_device_ids is not None),
             )
         except Exception as err:
             _LOGGER.exception("Migration %s -> %s failed, rolling back", source_stack, target_stack)
@@ -246,6 +247,7 @@ class ETLOrchestrator:
         auto_generate_quirks: bool,
         remap_entities: bool,
         existing_snapshot: Path | None = None,
+        is_partial: bool = False,
     ) -> MigrationReport:
         snapshot_dir = existing_snapshot or await self._backup_mgr.async_create_snapshot(
             label=f"inject_{target_stack}"
@@ -258,7 +260,14 @@ class ETLOrchestrator:
             self._emit_progress("stop_target", f"Stopping {target_stack}", 40)
             await tgt_connector.stop_service()
 
-            if network is not None:
+            target_has_network = await tgt_connector.is_available()
+            if is_partial and target_has_network:
+                warnings.append(
+                    f"Mode partiel : le réseau Zigbee existant de {target_stack} a été préservé "
+                    "pour ne pas perdre vos appareils déjà appairés. Pensez à ré-appairer "
+                    "uniquement le(s) appareil(s) migré(s) sur la cible."
+                )
+            elif network is not None:
                 self._emit_progress(
                     "transform",
                     f"Applying +{frame_counter_margin} frame_counter safety margin",
