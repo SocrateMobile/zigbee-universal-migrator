@@ -197,11 +197,64 @@ class Z2MConnector(BaseRadioConnector):
 
         await self._run_io(_write)
 
+    async def _read_z2m_devices_map(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Load Z2M devices map whether inline dict or external devices.yaml."""
+        raw_devs = cfg.get("devices")
+        if isinstance(raw_devs, dict):
+            return dict(raw_devs)
+        ext_files: list[str] = []
+        if isinstance(raw_devs, str) and raw_devs.strip():
+            ext_files = [raw_devs.strip()]
+        elif isinstance(raw_devs, list):
+            ext_files = [str(f).strip() for f in raw_devs if str(f).strip()]
+
+        merged: dict[str, Any] = {}
+        for rel in ext_files:
+            ext_path = self._z2m_dir / rel
+            loaded = await self._run_io(
+                lambda p=ext_path: (
+                    yaml.safe_load(p.read_text(encoding="utf-8"))
+                    if p.exists()
+                    else {}
+                )
+            )
+            if isinstance(loaded, dict):
+                merged.update(loaded)
+        return merged
+
+    async def _write_z2m_devices_map(
+        self, cfg: dict[str, Any], cfg_devices: dict[str, Any]
+    ) -> None:
+        """Persist Z2M devices map back to inline configuration.yaml or devices.yaml."""
+        raw_devs = cfg.get("devices")
+        target_rel: str | None = None
+        if isinstance(raw_devs, str) and raw_devs.strip():
+            target_rel = raw_devs.strip()
+        elif isinstance(raw_devs, list) and raw_devs:
+            target_rel = str(raw_devs[0]).strip()
+
+        if target_rel:
+            ext_path = self._z2m_dir / target_rel
+
+            def _write_ext() -> None:
+                ext_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = ext_path.with_suffix(ext_path.suffix + ".tmp")
+                tmp.write_text(
+                    yaml.safe_dump(cfg_devices, sort_keys=False, allow_unicode=True),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, ext_path)
+
+            await self._run_io(_write_ext)
+        else:
+            cfg["devices"] = cfg_devices
+            await self._write_z2m_config(cfg)
+
     async def extract_devices(self) -> list[PivotDevice]:
         """Extract Z2M devices from `database.db`, `configuration.yaml`, and HA registries."""
         db_entries = await self._read_database_lines()
         cfg = await self._read_z2m_config()
-        cfg_devices = cfg.get("devices", {}) or {}
+        cfg_devices = await self._read_z2m_devices_map(cfg)
         ha_devs, ha_ents = self._read_ha_registries_for_z2m()
 
         devices: list[PivotDevice] = []
@@ -412,7 +465,7 @@ class Z2MConnector(BaseRadioConnector):
         next_id = max((int(e.get("id", 0)) for e in existing), default=1) + 1
 
         cfg = await self._read_z2m_config()
-        cfg_devices: dict[str, Any] = dict(cfg.get("devices") or {})
+        cfg_devices = await self._read_z2m_devices_map(cfg)
 
         for dev in devices:
             if not dev.ieee_address:
@@ -420,10 +473,19 @@ class Z2MConnector(BaseRadioConnector):
             hex_key = ieee_to_hex_compact(dev.ieee_address)
             friendly = dev.custom_name or dev.original_name or hex_key
 
-            # Update configuration.yaml devices section
+            # Update configuration.yaml / devices.yaml devices section
             dev_opts = dict(cfg_devices.get(hex_key) or {})
             dev_opts["friendly_name"] = friendly
             cfg_devices[hex_key] = dev_opts
+
+            nwk_raw = dev.extra_metadata.get("nwkAddr", dev.extra_metadata.get("nwk", 0))
+            if isinstance(nwk_raw, str):
+                try:
+                    nwk_int = int(nwk_raw, 16) if nwk_raw.startswith("0x") else int(nwk_raw)
+                except ValueError:
+                    nwk_int = 0
+            else:
+                nwk_int = int(nwk_raw or 0)
 
             # Enrich database.db entry
             entry = by_ieee.get(dev.ieee_address)
@@ -432,7 +494,7 @@ class Z2MConnector(BaseRadioConnector):
                     "id": next_id,
                     "type": dev.extra_metadata.get("type", "EndDevice"),
                     "ieeeAddr": hex_key,
-                    "nwkAddr": dev.extra_metadata.get("nwkAddr", 0),
+                    "nwkAddr": nwk_int,
                     "manufId": dev.extra_metadata.get("manufId", 0),
                     "manufName": dev.manufacturer,
                     "powerSource": dev.extra_metadata.get("powerSource", "Battery"),
@@ -467,8 +529,7 @@ class Z2MConnector(BaseRadioConnector):
                             "binds": [],
                         }
 
-        cfg["devices"] = cfg_devices
-        await self._write_z2m_config(cfg)
+        await self._write_z2m_devices_map(cfg, cfg_devices)
         await self._write_database_lines(list(by_ieee.values()))
 
         # Clean stale state.json entries if present

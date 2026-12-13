@@ -170,9 +170,10 @@ class ETLOrchestrator:
         network: PivotNetwork | None = None
         devices: list[PivotDevice] = []
         src_connector: BaseRadioConnector | None = None
+        source_stopped = False
 
         try:
-            self._emit_progress("extract", f"Stopping & extracting {source_stack}", 20)
+            self._emit_progress("extract", f"Extracting from {source_stack}", 20)
             if source_stack in (
                 STACK_JEEDOM_ZIGBEE,
                 STACK_JEEDOM_Z2M,
@@ -189,9 +190,15 @@ class ETLOrchestrator:
                 devices = bundle.devices
             else:
                 src_connector = self.get_radio_connector(source_stack)
-                await src_connector.stop_service()
+                # For deCONZ stop first to unlock SQLite; for ZHA/Z2M extract live before stopping
+                if source_stack == STACK_DECONZ:
+                    await src_connector.stop_service()
+                    source_stopped = True
                 network = await src_connector.extract_network()
                 devices = await src_connector.extract_devices()
+                if not source_stopped:
+                    await src_connector.stop_service()
+                    source_stopped = True
 
             if selected_device_ids is not None:
                 devices = self._filter_devices(devices, selected_device_ids)
@@ -216,6 +223,11 @@ class ETLOrchestrator:
         except Exception as err:
             _LOGGER.exception("Migration %s -> %s failed, rolling back", source_stack, target_stack)
             await self._backup_mgr.async_rollback(snapshot_dir)
+            if source_stopped and src_connector is not None:
+                try:
+                    await src_connector.start_service()
+                except Exception:
+                    pass
             return MigrationReport(
                 success=False,
                 source_stack=source_stack,

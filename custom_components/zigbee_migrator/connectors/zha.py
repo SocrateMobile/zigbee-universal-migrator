@@ -252,7 +252,7 @@ class ZHAConnector(BaseRadioConnector):
                             endpoints=ep_map,
                             source_stack=STACK_ZHA,
                         ),
-                        extra_metadata={"nwk": getattr(dev, "nwk", None)},
+                        extra_metadata={"nwk": int(getattr(dev, "nwk", 0) or 0)},
                     )
                 )
             if devices:
@@ -306,38 +306,58 @@ class ZHAConnector(BaseRadioConnector):
                             "out_clusters": [],
                         }
 
-            if await _table_exists(db, f"in_clusters_{ver}"):
-                async with db.execute(
-                    f"SELECT ieee, endpoint_id, cluster FROM in_clusters_{ver}"
-                ) as cursor:
-                    async for ieee, ep_id, cluster in cursor:
-                        ieee_norm = normalize_ieee(str(ieee))
-                        ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
-                            int(ep_id), {"in_clusters": [], "out_clusters": []}
-                        )
-                        ep_dict["in_clusters"].append(int(cluster))
+            in_cl_cols = await _table_columns(db, f"in_clusters_{ver}")
+            if in_cl_cols:
+                c_col = "cluster_id" if "cluster_id" in in_cl_cols else ("cluster" if "cluster" in in_cl_cols else None)
+                if c_col:
+                    async with db.execute(
+                        f"SELECT ieee, endpoint_id, {c_col} FROM in_clusters_{ver}"
+                    ) as cursor:
+                        async for ieee, ep_id, cluster in cursor:
+                            ieee_norm = normalize_ieee(str(ieee))
+                            ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
+                                int(ep_id), {"in_clusters": [], "out_clusters": []}
+                            )
+                            ep_dict["in_clusters"].append(int(cluster))
 
-            if await _table_exists(db, f"out_clusters_{ver}"):
-                async with db.execute(
-                    f"SELECT ieee, endpoint_id, cluster FROM out_clusters_{ver}"
-                ) as cursor:
-                    async for ieee, ep_id, cluster in cursor:
-                        ieee_norm = normalize_ieee(str(ieee))
-                        ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
-                            int(ep_id), {"in_clusters": [], "out_clusters": []}
-                        )
-                        ep_dict["out_clusters"].append(int(cluster))
-            elif await _table_exists(db, f"clusters_{ver}"):
-                async with db.execute(
-                    f"SELECT ieee, endpoint_id, cluster_type, cluster FROM clusters_{ver}"
-                ) as cursor:
-                    async for ieee, ep_id, ctype, cluster in cursor:
-                        ieee_norm = normalize_ieee(str(ieee))
-                        ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
-                            int(ep_id), {"in_clusters": [], "out_clusters": []}
-                        )
-                        key = "in_clusters" if int(ctype) == 0 else "out_clusters"
-                        ep_dict[key].append(int(cluster))
+            out_cl_cols = await _table_columns(db, f"out_clusters_{ver}")
+            if out_cl_cols:
+                c_col = "cluster_id" if "cluster_id" in out_cl_cols else ("cluster" if "cluster" in out_cl_cols else None)
+                if c_col:
+                    async with db.execute(
+                        f"SELECT ieee, endpoint_id, {c_col} FROM out_clusters_{ver}"
+                    ) as cursor:
+                        async for ieee, ep_id, cluster in cursor:
+                            ieee_norm = normalize_ieee(str(ieee))
+                            ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
+                                int(ep_id), {"in_clusters": [], "out_clusters": []}
+                            )
+                            ep_dict["out_clusters"].append(int(cluster))
+            else:
+                cl_cols = await _table_columns(db, f"clusters_{ver}")
+                if cl_cols:
+                    c_col = "cluster_id" if "cluster_id" in cl_cols else ("cluster" if "cluster" in cl_cols else None)
+                    if c_col and "cluster_type" in cl_cols:
+                        async with db.execute(
+                            f"SELECT ieee, endpoint_id, cluster_type, {c_col} FROM clusters_{ver}"
+                        ) as cursor:
+                            async for ieee, ep_id, ctype, cluster in cursor:
+                                ieee_norm = normalize_ieee(str(ieee))
+                                ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
+                                    int(ep_id), {"in_clusters": [], "out_clusters": []}
+                                )
+                                key = "in_clusters" if int(ctype) == 0 else "out_clusters"
+                                ep_dict[key].append(int(cluster))
+                    elif c_col:
+                        async with db.execute(
+                            f"SELECT ieee, endpoint_id, {c_col} FROM clusters_{ver}"
+                        ) as cursor:
+                            async for ieee, ep_id, cluster in cursor:
+                                ieee_norm = normalize_ieee(str(ieee))
+                                ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
+                                    int(ep_id), {"in_clusters": [], "out_clusters": []}
+                                )
+                                ep_dict["in_clusters"].append(int(cluster))
 
             devices: list[PivotDevice] = []
             seen_ieees: set[str] = set()
@@ -650,9 +670,15 @@ class ZHAConnector(BaseRadioConnector):
             now_ts = datetime.now(UTC).timestamp()
             attr_cols = await _table_columns(db, f"attributes_cache_{ver}")
             has_v13_attrs = {"cluster_type", "cluster_id", "attr_id"}.issubset(attr_cols)
-            has_in_clusters = await _table_exists(db, f"in_clusters_{ver}")
-            has_out_clusters = await _table_exists(db, f"out_clusters_{ver}")
-            has_legacy_clusters = await _table_exists(db, f"clusters_{ver}")
+            in_cl_cols = await _table_columns(db, f"in_clusters_{ver}")
+            out_cl_cols = await _table_columns(db, f"out_clusters_{ver}")
+            leg_cl_cols = await _table_columns(db, f"clusters_{ver}")
+            has_in_clusters = bool(in_cl_cols)
+            has_out_clusters = bool(out_cl_cols)
+            has_legacy_clusters = bool(leg_cl_cols)
+            in_c_col = "cluster_id" if "cluster_id" in in_cl_cols else "cluster"
+            out_c_col = "cluster_id" if "cluster_id" in out_cl_cols else "cluster"
+            leg_c_col = "cluster_id" if "cluster_id" in leg_cl_cols else "cluster"
 
             dev_cols = await _table_columns(db, f"devices_{ver}")
             nwk_col = (
@@ -722,26 +748,26 @@ class ZHAConnector(BaseRadioConnector):
                             if has_in_clusters:
                                 await db.execute(
                                     f"INSERT OR IGNORE INTO in_clusters_{ver} "
-                                    "(ieee, endpoint_id, cluster) VALUES (?, ?, ?)",
+                                    f"(ieee, endpoint_id, {in_c_col}) VALUES (?, ?, ?)",
                                     (dev.ieee_address, int(ep_id), int(cid)),
                                 )
                             elif has_legacy_clusters:
                                 await db.execute(
                                     f"INSERT OR IGNORE INTO clusters_{ver} "
-                                    "(ieee, endpoint_id, cluster_type, cluster) VALUES (?, ?, 0, ?)",
+                                    f"(ieee, endpoint_id, cluster_type, {leg_c_col}) VALUES (?, ?, 0, ?)",
                                     (dev.ieee_address, int(ep_id), int(cid)),
                                 )
                         for cid in clusters.get("out_clusters", []):
                             if has_out_clusters:
                                 await db.execute(
                                     f"INSERT OR IGNORE INTO out_clusters_{ver} "
-                                    "(ieee, endpoint_id, cluster) VALUES (?, ?, ?)",
+                                    f"(ieee, endpoint_id, {out_c_col}) VALUES (?, ?, ?)",
                                     (dev.ieee_address, int(ep_id), int(cid)),
                                 )
                             elif has_legacy_clusters:
                                 await db.execute(
                                     f"INSERT OR IGNORE INTO clusters_{ver} "
-                                    "(ieee, endpoint_id, cluster_type, cluster) VALUES (?, ?, 1, ?)",
+                                    f"(ieee, endpoint_id, cluster_type, {leg_c_col}) VALUES (?, ?, 1, ?)",
                                     (dev.ieee_address, int(ep_id), int(cid)),
                                 )
             await db.commit()
