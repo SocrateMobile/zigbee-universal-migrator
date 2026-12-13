@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "zigbee_migrator"
-VERSION: Final = "1.0.0"
+VERSION: Final = "1.1.0"
 
 # Storage & Paths
 BACKUP_DIR_NAME: Final = "zigbee_migrator_backups"
