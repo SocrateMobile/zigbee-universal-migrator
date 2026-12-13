@@ -64,26 +64,18 @@ class Z2MConnector(BaseRadioConnector):
         return await self._run_io(_check)
 
     async def stop_service(self) -> None:
-        """Stop Z2M via Supervisor API; log guidance if running externally."""
-        status, body = await self._call_supervisor(
-            "POST", f"/addons/{Z2M_ADDON_SLUG}/stop"
-        )
-        if status in (200, 202):
+        """Stop Z2M via official Supervisor API; log guidance if running externally."""
+        if await self._async_addon_action(Z2M_ADDON_SLUG, "stop"):
             _LOGGER.info("Stopped Zigbee2MQTT Supervisor add-on")
             return
         _LOGGER.info(
-            "Supervisor stop for Zigbee2MQTT returned %s (%s); "
-            "assuming external container or manual stop.",
-            status,
-            body,
+            "Supervisor stop for Zigbee2MQTT unavailable; "
+            "assuming external container or manual stop."
         )
 
     async def start_service(self) -> None:
-        """Start Z2M via Supervisor API or trigger MQTT bridge restart."""
-        status, _body = await self._call_supervisor(
-            "POST", f"/addons/{Z2M_ADDON_SLUG}/start"
-        )
-        if status in (200, 202):
+        """Start Z2M via official Supervisor API or trigger MQTT bridge restart."""
+        if await self._async_addon_action(Z2M_ADDON_SLUG, "start"):
             _LOGGER.info("Started Zigbee2MQTT Supervisor add-on")
             return
 

@@ -56,34 +56,48 @@ class BaseConnector(ABC):
 
         await self._run_io(_write)
 
-    async def _call_supervisor(
-        self, method: str, endpoint: str, payload: dict[str, Any] | None = None
-    ) -> tuple[int, dict[str, Any]]:
-        """Call Home Assistant Supervisor REST API if running under HA OS / Supervised."""
-        token = os.environ.get("SUPERVISOR_TOKEN")
-        if not token:
-            return (0, {"error": "SUPERVISOR_TOKEN not available"})
+    async def _async_addon_action(self, slug: str, action: str) -> bool:
+        """Start or stop a Supervisor add-on via official HA Supervisor API/services.
 
+        Uses `homeassistant.components.hassio.get_supervisor_client(hass)` with
+        fallback to `hassio.addon_stop` / `hassio.addon_start` services, avoiding
+        the deprecated `SUPERVISOR_TOKEN` HTTP calls.
+        """
         if self._hass is None:
-            return (0, {"error": "Home Assistant instance not available"})
+            return False
 
         try:
-            from homeassistant.helpers.aiohttp_client import async_get_clientsession
+            from homeassistant.components.hassio import get_supervisor_client
 
-            session = async_get_clientsession(self._hass)
-            url = f"http://supervisor{endpoint}"
-            headers = {"Authorization": f"Bearer {token}"}
-            async with session.request(
-                method, url, headers=headers, json=payload, timeout=30
-            ) as resp:
-                try:
-                    body = await resp.json()
-                except Exception:
-                    body = {"text": await resp.text()}
-                return (resp.status, body)
+            client = get_supervisor_client(self._hass)
+            if action == "stop":
+                await client.addons.stop_addon(slug)
+                return True
+            if action == "start":
+                await client.addons.start_addon(slug)
+                return True
         except Exception as err:
-            _LOGGER.warning("Supervisor API call %s %s failed: %s", method, endpoint, err)
-            return (500, {"error": str(err)})
+            _LOGGER.debug(
+                "get_supervisor_client %s(%s) unavailable or failed (%s); trying hassio service",
+                action,
+                slug,
+                err,
+            )
+
+        service_name = f"addon_{action}"
+        if hasattr(self._hass, "services") and self._hass.services.has_service(
+            "hassio", service_name
+        ):
+            try:
+                await self._hass.services.async_call(
+                    "hassio", service_name, {"addon": slug}, blocking=True
+                )
+                return True
+            except Exception as err:
+                _LOGGER.warning(
+                    "hassio.%s for %s failed: %s", service_name, slug, err
+                )
+        return False
 
 
 class BaseRadioConnector(BaseConnector):

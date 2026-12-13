@@ -61,20 +61,14 @@ class DeconzConnector(BaseRadioConnector):
         return await self._run_io(self._db_path.exists)
 
     async def stop_service(self) -> None:
-        status, _body = await self._call_supervisor(
-            "POST", f"/addons/{DECONZ_ADDON_SLUG}/stop"
-        )
-        if status in (200, 202):
+        if await self._async_addon_action(DECONZ_ADDON_SLUG, "stop"):
             _LOGGER.info("Stopped deCONZ Supervisor add-on")
         if self._hass is not None and hasattr(self._hass, "config_entries"):
             for entry in self._hass.config_entries.async_entries("deconz"):
                 await self._hass.config_entries.async_unload(entry.entry_id)
 
     async def start_service(self) -> None:
-        status, _body = await self._call_supervisor(
-            "POST", f"/addons/{DECONZ_ADDON_SLUG}/start"
-        )
-        if status in (200, 202):
+        if await self._async_addon_action(DECONZ_ADDON_SLUG, "start"):
             _LOGGER.info("Started deCONZ Supervisor add-on")
         if self._hass is not None and hasattr(self._hass, "config_entries"):
             for entry in self._hass.config_entries.async_entries("deconz"):
