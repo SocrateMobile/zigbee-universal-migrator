@@ -54,7 +54,12 @@ class ProprietaryHubConnector(BaseHubConnector):
             entry_domains[entry.entry_id] = entry.domain
 
         devices: list[PivotDevice] = []
-        for dev in dev_reg.devices.values():
+        dev_iter = (
+            dev_reg.devices.values()
+            if isinstance(dev_reg.devices, dict)
+            else dev_reg.devices
+        )
+        for dev in dev_iter:
             matched_domain = self._match_device_domain(dev, entry_domains)
             if not matched_domain:
                 continue
@@ -117,11 +122,20 @@ class ProprietaryHubConnector(BaseHubConnector):
     def _match_device_domain(
         self, dev: Any, entry_domains: dict[str, str]
     ) -> str | None:
-        for entry_id in dev.config_entries:
-            domain = entry_domains.get(entry_id)
+        primary_entry_id = getattr(dev, "config_entry_id", None)
+        if primary_entry_id is not None:
+            domain = entry_domains.get(primary_entry_id)
             if domain in self._domains:
                 return domain
-        for domain, _ident in dev.identifiers:
+        else:
+            for entry_id in getattr(dev, "config_entries", ()):
+                domain = entry_domains.get(entry_id)
+                if domain in self._domains:
+                    return domain
+        for ident_tuple in dev.identifiers:
+            if not ident_tuple:
+                continue
+            domain = ident_tuple[0]
             if domain in self._domains:
                 return domain
         return None
@@ -156,7 +170,10 @@ def _extract_hub_specific_metadata(
     }
 
     # Try MAC / Zigbee IEEE from connections or identifiers
-    for conn_type, conn_val in getattr(dev, "connections", set()):
+    for conn_tuple in getattr(dev, "connections", set()):
+        if len(conn_tuple) < 2:
+            continue
+        conn_type, conn_val = conn_tuple[0], conn_tuple[1]
         if conn_type in ("mac", "zigbee"):
             try:
                 ieee_addr = normalize_ieee(str(conn_val))
@@ -166,8 +183,10 @@ def _extract_hub_specific_metadata(
 
     if domain == "hue":
         # Hue unique_id or identifier often contains the 8-byte Zigbee MAC (00:17:88:01:...)
-        for _d, ident in dev.identifiers:
-            candidate = str(ident).split("-")[0]
+        for ident_tuple in dev.identifiers:
+            if len(ident_tuple) < 2:
+                continue
+            candidate = str(ident_tuple[-1]).split("-")[0]
             try:
                 ieee_addr = normalize_ieee(candidate)
                 break

@@ -289,11 +289,16 @@ class Z2MConnector(BaseRadioConnector):
         devs_by_key: dict[str, dict[str, Any]] = {}
         ents_by_dev: dict[str, list[PivotEntity]] = {}
 
-        for dev in dev_reg.devices.values():
+        dev_iter = (
+            dev_reg.devices.values()
+            if isinstance(dev_reg.devices, dict)
+            else dev_reg.devices
+        )
+        for dev in dev_iter:
             z2m_key: str | None = None
-            for domain, ident in dev.identifiers:
-                if domain == "mqtt" and "zigbee2mqtt_" in str(ident):
-                    z2m_key = str(ident).split("zigbee2mqtt_", 1)[1]
+            for ident_tuple in dev.identifiers:
+                if len(ident_tuple) >= 2 and ident_tuple[0] == "mqtt" and "zigbee2mqtt_" in str(ident_tuple[1]):
+                    z2m_key = str(ident_tuple[1]).split("zigbee2mqtt_", 1)[1]
                     break
             if not z2m_key:
                 continue

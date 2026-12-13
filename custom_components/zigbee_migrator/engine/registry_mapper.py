@@ -215,9 +215,16 @@ class RegistryMapper:
     def _index_target_devices(self, dev_reg: Any, target_stack: str) -> dict[str, Any]:
         """Index HA devices belonging to `target_stack` by normalized IEEE."""
         indexed: dict[str, Any] = {}
-        for dev in dev_reg.devices.values():
-            for domain, ident in dev.identifiers:
-                ident_str = str(ident)
+        dev_iter = (
+            dev_reg.devices.values()
+            if isinstance(dev_reg.devices, dict)
+            else dev_reg.devices
+        )
+        for dev in dev_iter:
+            for ident_tuple in dev.identifiers:
+                if len(ident_tuple) < 2:
+                    continue
+                domain, ident_str = ident_tuple[0], str(ident_tuple[1])
                 candidate: str | None = None
                 if target_stack == "zha" and domain == "zha":
                     candidate = ident_str

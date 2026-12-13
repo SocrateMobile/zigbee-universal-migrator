@@ -297,12 +297,17 @@ class ZHAConnector(BaseRadioConnector):
         devices_by_ieee: dict[str, dict[str, Any]] = {}
         entities_by_dev: dict[str, list[PivotEntity]] = {}
 
-        for dev in dev_reg.devices.values():
+        dev_iter = (
+            dev_reg.devices.values()
+            if isinstance(dev_reg.devices, dict)
+            else dev_reg.devices
+        )
+        for dev in dev_iter:
             zha_ieee: str | None = None
-            for domain, ident in dev.identifiers:
-                if domain == "zha":
+            for ident_tuple in dev.identifiers:
+                if len(ident_tuple) >= 2 and ident_tuple[0] == "zha":
                     try:
-                        zha_ieee = normalize_ieee(str(ident))
+                        zha_ieee = normalize_ieee(str(ident_tuple[1]))
                     except ValueError:
                         continue
             if not zha_ieee:

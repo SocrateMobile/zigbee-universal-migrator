@@ -235,7 +235,10 @@ class GuidedPairingEngine:
             return
 
         ieee: str | None = None
-        for domain, ident in dev.identifiers:
+        for ident_tuple in dev.identifiers:
+            if len(ident_tuple) < 2:
+                continue
+            domain, ident = ident_tuple[0], ident_tuple[1]
             if self._state.target_stack == STACK_ZHA and domain == "zha":
                 ieee = str(ident)
                 break
