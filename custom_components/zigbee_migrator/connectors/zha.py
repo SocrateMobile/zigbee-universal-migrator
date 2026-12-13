@@ -153,32 +153,45 @@ class ZHAConnector(BaseRadioConnector):
             nodes_by_ieee: dict[str, PivotNetworkNode] = {
                 n.ieee_address: n for n in pivot.devices_network_table
             }
+            dev_cols = await _table_columns(db, f"devices_{ver}")
             nd_cols = await _table_columns(db, f"node_descriptors_{ver}")
-            if "value" in nd_cols:
-                query = (
-                    f"SELECT d.ieee, d.nwk, d.status, nd.value "
-                    f"FROM devices_{ver} d "
-                    f"LEFT JOIN node_descriptors_{ver} nd ON d.ieee = nd.ieee"
-                )
-            else:
-                query = f"SELECT d.ieee, d.nwk, d.status, NULL FROM devices_{ver} d"
-
-            async with db.execute(query) as cursor:
-                async for ieee, nwk, _status, nd_blob in cursor:
-                    ieee_norm = normalize_ieee(str(ieee))
-                    nwk_hex = normalize_pan_id(int(nwk)) if isinstance(nwk, int) else normalize_pan_id(str(nwk))
-                    nd_hex = nd_blob.hex() if isinstance(nd_blob, (bytes, bytearray)) else None
-                    if ieee_norm in nodes_by_ieee:
-                        nodes_by_ieee[ieee_norm].nwk_address = nwk_hex
-                        if nd_hex:
-                            nodes_by_ieee[ieee_norm].node_descriptor = nd_hex
-                    else:
-                        nodes_by_ieee[ieee_norm] = PivotNetworkNode(
-                            ieee_address=ieee_norm,
-                            nwk_address=nwk_hex,
-                            node_descriptor=nd_hex,
-                            is_coordinator=(nwk_hex == "0000"),
+            nwk_expr = (
+                "d.nwk"
+                if "nwk" in dev_cols
+                else ("d.nwk_address" if "nwk_address" in dev_cols else "'fffe'")
+            )
+            nd_expr = "nd.value" if "value" in nd_cols else "NULL"
+            join_clause = (
+                f"LEFT JOIN node_descriptors_{ver} nd ON d.ieee = nd.ieee"
+                if "value" in nd_cols
+                else ""
+            )
+            if "ieee" in dev_cols:
+                query = f"SELECT d.ieee, {nwk_expr}, {nd_expr} FROM devices_{ver} d {join_clause}"
+                async with db.execute(query) as cursor:
+                    async for ieee, nwk, nd_blob in cursor:
+                        ieee_norm = normalize_ieee(str(ieee))
+                        nwk_hex = (
+                            normalize_pan_id(int(nwk))
+                            if isinstance(nwk, int)
+                            else normalize_pan_id(str(nwk or "fffe"))
                         )
+                        nd_hex = (
+                            nd_blob.hex()
+                            if isinstance(nd_blob, (bytes, bytearray))
+                            else None
+                        )
+                        if ieee_norm in nodes_by_ieee:
+                            nodes_by_ieee[ieee_norm].nwk_address = nwk_hex
+                            if nd_hex:
+                                nodes_by_ieee[ieee_norm].node_descriptor = nd_hex
+                        else:
+                            nodes_by_ieee[ieee_norm] = PivotNetworkNode(
+                                ieee_address=ieee_norm,
+                                nwk_address=nwk_hex,
+                                node_descriptor=nd_hex,
+                                is_coordinator=(nwk_hex == "0000"),
+                            )
 
             pivot.devices_network_table = list(nodes_by_ieee.values())
             return pivot
@@ -328,10 +341,17 @@ class ZHAConnector(BaseRadioConnector):
 
             devices: list[PivotDevice] = []
             seen_ieees: set[str] = set()
+            dev_cols = await _table_columns(db, f"devices_{ver}")
+            nwk_col = (
+                "nwk"
+                if "nwk" in dev_cols
+                else ("nwk_address" if "nwk_address" in dev_cols else None)
+            )
+            nwk_expr = nwk_col if nwk_col else "'fffe'"
             async with db.execute(
-                f"SELECT ieee, nwk, status FROM devices_{ver}"
+                f"SELECT ieee, {nwk_expr} FROM devices_{ver}"
             ) as cursor:
-                async for ieee, nwk, _status in cursor:
+                async for ieee, nwk in cursor:
                     ieee_norm = normalize_ieee(str(ieee))
                     if nwk in (0, "0", "0000", "0x0000"):
                         continue  # Skip coordinator
@@ -526,13 +546,26 @@ class ZHAConnector(BaseRadioConnector):
             )
 
             # Upsert devices and node descriptors
+            dev_cols = await _table_columns(db, f"devices_{ver}")
+            nwk_col = (
+                "nwk"
+                if "nwk" in dev_cols
+                else ("nwk_address" if "nwk_address" in dev_cols else "nwk")
+            )
+            has_status = "status" in dev_cols
             nd_cols = await _table_columns(db, f"node_descriptors_{ver}")
             for node in network.devices_network_table:
                 nwk_int = int(node.nwk_address, 16)
-                await db.execute(
-                    f"INSERT OR REPLACE INTO devices_{ver} (ieee, nwk, status) VALUES (?, ?, ?)",
-                    (node.ieee_address, nwk_int, 2),
-                )
+                if has_status:
+                    await db.execute(
+                        f"INSERT OR REPLACE INTO devices_{ver} (ieee, {nwk_col}, status) VALUES (?, ?, ?)",
+                        (node.ieee_address, nwk_int, 2),
+                    )
+                else:
+                    await db.execute(
+                        f"INSERT OR REPLACE INTO devices_{ver} (ieee, {nwk_col}) VALUES (?, ?)",
+                        (node.ieee_address, nwk_int),
+                    )
                 if node.node_descriptor and "value" in nd_cols:
                     nd_bytes = bytes.fromhex(node.node_descriptor)
                     await db.execute(
@@ -621,6 +654,14 @@ class ZHAConnector(BaseRadioConnector):
             has_out_clusters = await _table_exists(db, f"out_clusters_{ver}")
             has_legacy_clusters = await _table_exists(db, f"clusters_{ver}")
 
+            dev_cols = await _table_columns(db, f"devices_{ver}")
+            nwk_col = (
+                "nwk"
+                if "nwk" in dev_cols
+                else ("nwk_address" if "nwk_address" in dev_cols else "nwk")
+            )
+            has_status = "status" in dev_cols
+
             for dev in devices:
                 if not dev.ieee_address:
                     continue
@@ -630,10 +671,16 @@ class ZHAConnector(BaseRadioConnector):
                     if isinstance(nwk_raw, int)
                     else int(normalize_pan_id(str(nwk_raw)), 16)
                 )
-                await db.execute(
-                    f"INSERT OR IGNORE INTO devices_{ver} (ieee, nwk, status) VALUES (?, ?, ?)",
-                    (dev.ieee_address, nwk_int, 2),
-                )
+                if has_status:
+                    await db.execute(
+                        f"INSERT OR IGNORE INTO devices_{ver} (ieee, {nwk_col}, status) VALUES (?, ?, ?)",
+                        (dev.ieee_address, nwk_int, 2),
+                    )
+                else:
+                    await db.execute(
+                        f"INSERT OR IGNORE INTO devices_{ver} (ieee, {nwk_col}) VALUES (?, ?)",
+                        (dev.ieee_address, nwk_int),
+                    )
                 # Populate Basic cluster manufacturer & model
                 if has_v13_attrs:
                     ts_col = "timestamp" if "timestamp" in attr_cols else "last_updated"
