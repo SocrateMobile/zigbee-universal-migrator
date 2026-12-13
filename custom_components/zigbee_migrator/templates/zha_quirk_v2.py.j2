@@ -1,0 +1,85 @@
+"""Auto-generated ZHA v2 Quirk by Zigbee Universal Migrator.
+
+Manufacturer: {{ spec.manufacturer }}
+Model: {{ spec.model }}
+Source Stack: {{ spec.source_stack }}
+"""
+
+from zigpy.quirks.v2 import QuirkBuilder
+{% if spec.uses_tuya_ef00 %}
+from zigpy.quirks.v2.homeassistant import EntityType
+from zigpy.quirks.v2.homeassistant.binary_sensor import BinarySensorDeviceClass
+from zigpy.quirks.v2.homeassistant.number import NumberDeviceClass
+from zigpy.quirks.v2.homeassistant.sensor import SensorDeviceClass, SensorStateClass
+from zhaquirks.tuya.builder import TuyaQuirkBuilder
+{% endif %}
+
+(
+{% if spec.uses_tuya_ef00 %}
+    TuyaQuirkBuilder("{{ spec.manufacturer }}", "{{ spec.model }}")
+{% for dp in spec.data_points %}
+{% if dp.domain == "switch" %}
+    .tuya_switch(
+        dp_id={{ dp.dp_id }},
+        attribute_name="{{ dp.attribute_name }}",
+        translation_key="{{ dp.attribute_name }}",
+        fallback_name="{{ dp.ha_role | replace('_', ' ') | title }}",
+    )
+{% elif dp.domain == "binary_sensor" %}
+    .tuya_binary_sensor(
+        dp_id={{ dp.dp_id }},
+        attribute_name="{{ dp.attribute_name }}",
+{% if dp.device_class %}
+        device_class=BinarySensorDeviceClass.{{ dp.device_class | upper }},
+{% endif %}
+        fallback_name="{{ dp.ha_role | replace('_', ' ') | title }}",
+    )
+{% elif dp.domain == "number" %}
+    .tuya_number(
+        dp_id={{ dp.dp_id }},
+        attribute_name="{{ dp.attribute_name }}",
+        type=float,
+{% if dp.min_value is not none %}
+        min_value={{ dp.min_value }},
+{% endif %}
+{% if dp.max_value is not none %}
+        max_value={{ dp.max_value }},
+{% endif %}
+{% if dp.step is not none %}
+        step={{ dp.step }},
+{% endif %}
+{% if dp.unit_of_measurement %}
+        unit="{{ dp.unit_of_measurement }}",
+{% endif %}
+        fallback_name="{{ dp.ha_role | replace('_', ' ') | title }}",
+    )
+{% elif dp.domain == "select" %}
+    .tuya_enum(
+        dp_id={{ dp.dp_id }},
+        attribute_name="{{ dp.attribute_name }}",
+        enum_class=dict({{ dp.enum_values }}),
+        fallback_name="{{ dp.ha_role | replace('_', ' ') | title }}",
+    )
+{% else %}
+    .tuya_sensor(
+        dp_id={{ dp.dp_id }},
+        attribute_name="{{ dp.attribute_name }}",
+        type=float,
+{% if dp.device_class %}
+        device_class=SensorDeviceClass.{{ dp.device_class | upper }},
+{% endif %}
+{% if dp.unit_of_measurement %}
+        unit="{{ dp.unit_of_measurement }}",
+{% endif %}
+        state_class=SensorStateClass.MEASUREMENT,
+        fallback_name="{{ dp.ha_role | replace('_', ' ') | title }}",
+    )
+{% endif %}
+{% endfor %}
+    .skip_configuration()
+{% else %}
+    QuirkBuilder("{{ spec.manufacturer }}", "{{ spec.model }}")
+    .skip_configuration()
+{% endif %}
+    .add_to_registry()
+)

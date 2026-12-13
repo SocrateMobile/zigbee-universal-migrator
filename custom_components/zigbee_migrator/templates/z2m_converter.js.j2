@@ -1,0 +1,60 @@
+/**
+ * Auto-generated Zigbee2MQTT External Converter by Zigbee Universal Migrator.
+ * Manufacturer: {{ spec.manufacturer }}
+ * Model: {{ spec.model }}
+ * Source Stack: {{ spec.source_stack }}
+ */
+
+const m = require('zigbee-herdsman-converters/lib/modernExtend');
+{% if spec.uses_tuya_ef00 %}
+const tuya = require('zigbee-herdsman-converters/lib/tuya');
+{% endif %}
+
+const definition = {
+    fingerprint: [
+        {
+            modelID: '{{ spec.model }}',
+            manufacturerName: '{{ spec.manufacturer }}',
+        },
+    ],
+    model: '{{ spec.model }}',
+    vendor: '{{ spec.manufacturer }}',
+    description: 'Auto-migrated device definition ({{ spec.manufacturer }} {{ spec.model }})',
+    extend: [
+{% if spec.uses_tuya_ef00 %}
+        tuya.modernExtend.tuyaBase({
+            dp: true,
+        }),
+{% else %}
+{% for ext in modern_extends %}
+        {{ ext }},
+{% endfor %}
+{% endif %}
+    ],
+{% if spec.uses_tuya_ef00 and spec.data_points %}
+    exposes: [
+{% for dp in spec.data_points %}
+{% if dp.domain == "switch" %}
+        tuya.exposes.switch().withState('{{ dp.attribute_name }}', true, '{{ dp.ha_role }}'),
+{% elif dp.domain == "binary_sensor" %}
+        e.binary('{{ dp.attribute_name }}', ea.STATE, true, false).withDescription('{{ dp.ha_role }}'),
+{% elif dp.domain == "number" %}
+        e.numeric('{{ dp.attribute_name }}', ea.STATE_SET){% if dp.min_value is not none %}.withValueMin({{ dp.min_value }}){% endif %}{% if dp.max_value is not none %}.withValueMax({{ dp.max_value }}){% endif %}{% if dp.unit_of_measurement %}.withUnit('{{ dp.unit_of_measurement }}'){% endif %},
+{% elif dp.domain == "select" %}
+        e.enum('{{ dp.attribute_name }}', ea.STATE_SET, {{ dp.enum_values.values() | list | tojson }}),
+{% else %}
+        e.numeric('{{ dp.attribute_name }}', ea.STATE){% if dp.unit_of_measurement %}.withUnit('{{ dp.unit_of_measurement }}'){% endif %},
+{% endif %}
+{% endfor %}
+    ],
+    meta: {
+        tuyaDatapoints: [
+{% for dp in spec.data_points %}
+            [{{ dp.dp_id }}, '{{ dp.attribute_name }}', tuya.valueConverter.{{ dp.dp_type }}],
+{% endfor %}
+        ],
+    },
+{% endif %}
+};
+
+module.exports = definition;

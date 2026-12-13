@@ -1,0 +1,34 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Zigbee Universal Migrator",
+        "description": "Configure default migration stacks, coordinator hardware, and anti-replay safety margin.",
+        "data": {
+          "source_stack": "Source Zigbee Stack",
+          "target_stack": "Target Zigbee Stack",
+          "coordinator_port": "Coordinator Serial / Network Port",
+          "frame_counter_margin": "Frame Counter Safety Margin",
+          "auto_generate_quirks": "Automatically generate ZHA Quirks / Z2M Converters"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Only a single instance of Zigbee Universal Migrator is allowed."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Migration Options",
+        "description": "Tune anti-replay safety margin, quirk generation, and legacy entity preservation.",
+        "data": {
+          "frame_counter_margin": "Frame Counter Safety Margin",
+          "auto_generate_quirks": "Automatically generate ZHA Quirks / Z2M Converters",
+          "keep_legacy_entities": "Preserve legacy entities (rename & disable instead of deleting)",
+          "legacy_suffix": "Legacy Entity Suffix"
+        }
+      }
+    }
+  }
+}

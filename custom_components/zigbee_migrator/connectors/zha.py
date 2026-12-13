@@ -1,0 +1,540 @@
+"""ZHA (Zigbee Home Automation) connector.
+
+Supports async SQLite reading/writing of `/config/zigbee.db` (v12/v13 schema),
+native `zigpy.backups.BackupManager` Open ZigBee Backup generation/restore,
+and ZHA config_entry management.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import json
+import logging
+from pathlib import Path
+import sqlite3
+from typing import Any
+
+from ..const import STACK_ZHA
+from ..models import (
+    NetworkKey,
+    NetworkMetadata,
+    PivotDevice,
+    PivotEntity,
+    PivotNetwork,
+    PivotNetworkNode,
+    QuirkSpec,
+    TrustCenterLinkKey,
+    normalize_hex_key,
+    normalize_ieee,
+    normalize_pan_id,
+)
+from .base import BaseRadioConnector, ConnectorError
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class ZHAConnector(BaseRadioConnector):
+    """Connector for Home Assistant's built-in ZHA integration."""
+
+    stack_id = STACK_ZHA
+
+    def __init__(
+        self,
+        hass: Any,
+        config_dir: Path | None = None,
+        db_path: Path | None = None,
+    ) -> None:
+        super().__init__(hass, config_dir)
+        self._db_path = db_path or (self._config_dir / "zigbee.db")
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    async def is_available(self) -> bool:
+        return await self._run_io(self._db_path.exists)
+
+    def _get_zha_config_entry(self) -> Any | None:
+        if self._hass is None or not hasattr(self._hass, "config_entries"):
+            return None
+        entries = self._hass.config_entries.async_entries("zha")
+        return entries[0] if entries else None
+
+    async def stop_service(self) -> None:
+        """Unload ZHA config entry cleanly so zigbee.db is unlocked."""
+        entry = self._get_zha_config_entry()
+        if entry is not None and self._hass is not None:
+            _LOGGER.info("Unloading ZHA config entry %s before DB access", entry.entry_id)
+            await self._hass.config_entries.async_unload(entry.entry_id)
+
+    async def start_service(self) -> None:
+        """Reload/setup ZHA config entry after migration."""
+        entry = self._get_zha_config_entry()
+        if entry is not None and self._hass is not None:
+            _LOGGER.info("Reloading ZHA config entry %s", entry.entry_id)
+            await self._hass.config_entries.async_reload(entry.entry_id)
+
+    def _get_zha_gateway(self) -> Any | None:
+        """Retrieve live ZHA gateway / zigpy ControllerApplication if loaded."""
+        if self._hass is None:
+            return None
+        zha_data = self._hass.data.get("zha")
+        if zha_data is None:
+            return None
+        gateway = getattr(zha_data, "gateway_proxy", None)
+        if gateway is not None:
+            return getattr(gateway, "gateway", gateway)
+        if isinstance(zha_data, dict):
+            return zha_data.get("gateway")
+        return getattr(zha_data, "gateway", None)
+
+    async def _detect_schema_suffix(self, db: Any) -> str:
+        """Detect v13 vs v12 table suffix in zigbee.db."""
+        async with db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'devices_v%'"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        names = {r[0] for r in rows}
+        for ver in ("v13", "v12", "v11"):
+            if f"devices_{ver}" in names:
+                return ver
+        raise ConnectorError("No supported devices_v11/v12/v13 table found in zigbee.db")
+
+    async def _open_aiosqlite(self) -> Any:
+        try:
+            import aiosqlite
+        except ImportError as err:
+            raise ConnectorError("aiosqlite is required for ZHA DB access") from err
+        return await aiosqlite.connect(str(self._db_path))
+
+    async def extract_network(self) -> PivotNetwork:
+        """Extract network credentials via live zigpy BackupManager or zigbee.db."""
+        gateway = self._get_zha_gateway()
+        app = getattr(gateway, "application_controller", None) if gateway else None
+
+        if app is not None and hasattr(app, "backups"):
+            try:
+                backup = await app.backups.create_backup(load_devices=True)
+                return PivotNetwork.from_open_zigbee_backup(
+                    backup.as_dict(), source_stack=STACK_ZHA
+                )
+            except Exception as err:
+                _LOGGER.warning(
+                    "Live zigpy BackupManager failed (%s), falling back to zigbee.db", err
+                )
+
+        if not await self.is_available():
+            raise ConnectorError(f"ZHA database not found at {self._db_path}")
+
+        db = await self._open_aiosqlite()
+        try:
+            ver = await self._detect_schema_suffix(db)
+            backup_row = None
+            async with db.execute(
+                f"SELECT backup_json FROM network_backups_{ver} ORDER BY id DESC LIMIT 1"
+            ) as cursor:
+                backup_row = await cursor.fetchone()
+
+            if backup_row and backup_row[0]:
+                backup_dict = json.loads(backup_row[0])
+                pivot = PivotNetwork.from_open_zigbee_backup(
+                    backup_dict, source_stack=STACK_ZHA
+                )
+            else:
+                raise ConnectorError(
+                    "No network_backups entry in zigbee.db; ensure ZHA has created at least one backup"
+                )
+
+            # Enrich node table from devices & node_descriptors tables
+            nodes_by_ieee: dict[str, PivotNetworkNode] = {
+                n.ieee_address: n for n in pivot.devices_network_table
+            }
+            async with db.execute(
+                f"SELECT d.ieee, d.nwk, d.status, nd.value "
+                f"FROM devices_{ver} d "
+                f"LEFT JOIN node_descriptors_{ver} nd ON d.ieee = nd.ieee"
+            ) as cursor:
+                async for ieee, nwk, _status, nd_blob in cursor:
+                    ieee_norm = normalize_ieee(str(ieee))
+                    nwk_hex = normalize_pan_id(int(nwk)) if isinstance(nwk, int) else normalize_pan_id(str(nwk))
+                    nd_hex = nd_blob.hex() if isinstance(nd_blob, (bytes, bytearray)) else None
+                    if ieee_norm in nodes_by_ieee:
+                        nodes_by_ieee[ieee_norm].nwk_address = nwk_hex
+                        if nd_hex:
+                            nodes_by_ieee[ieee_norm].node_descriptor = nd_hex
+                    else:
+                        nodes_by_ieee[ieee_norm] = PivotNetworkNode(
+                            ieee_address=ieee_norm,
+                            nwk_address=nwk_hex,
+                            node_descriptor=nd_hex,
+                            is_coordinator=(nwk_hex == "0000"),
+                        )
+
+            pivot.devices_network_table = list(nodes_by_ieee.values())
+            return pivot
+        finally:
+            await db.close()
+
+    async def extract_devices(self) -> list[PivotDevice]:
+        """Extract ZHA devices, attributes cache, endpoints, and HA entities."""
+        if not await self.is_available():
+            raise ConnectorError(f"ZHA database not found at {self._db_path}")
+
+        db = await self._open_aiosqlite()
+        try:
+            ver = await self._detect_schema_suffix(db)
+
+            # Load attributes cache (manufacturer = 0x0004, model = 0x0005 on Basic cluster 0x0000)
+            attrs_by_ieee: dict[str, dict[tuple[int, int, int], Any]] = {}
+            async with db.execute(
+                f"SELECT ieee, endpoint_id, cluster, attrid, value FROM attributes_cache_{ver}"
+            ) as cursor:
+                async for ieee, ep_id, cluster, attrid, value in cursor:
+                    ieee_norm = normalize_ieee(str(ieee))
+                    attrs_by_ieee.setdefault(ieee_norm, {})[
+                        (int(ep_id), int(cluster), int(attrid))
+                    ] = value
+
+            # Load endpoints & clusters
+            eps_by_ieee: dict[str, dict[int, dict[str, list[int]]]] = {}
+            async with db.execute(
+                f"SELECT ieee, endpoint_id, profile_id, device_type FROM endpoints_{ver}"
+            ) as cursor:
+                async for ieee, ep_id, _prof, _dev_type in cursor:
+                    ieee_norm = normalize_ieee(str(ieee))
+                    eps_by_ieee.setdefault(ieee_norm, {})[int(ep_id)] = {
+                        "in_clusters": [],
+                        "out_clusters": [],
+                    }
+
+            async with db.execute(
+                f"SELECT ieee, endpoint_id, cluster_type, cluster FROM clusters_{ver}"
+            ) as cursor:
+                async for ieee, ep_id, ctype, cluster in cursor:
+                    ieee_norm = normalize_ieee(str(ieee))
+                    ep_dict = eps_by_ieee.setdefault(ieee_norm, {}).setdefault(
+                        int(ep_id), {"in_clusters": [], "out_clusters": []}
+                    )
+                    key = "in_clusters" if int(ctype) == 0 else "out_clusters"
+                    ep_dict[key].append(int(cluster))
+
+            # Map HA registry metadata if running inside HA
+            ha_devices_by_ieee, ha_entities_by_dev = self._read_ha_registries_for_zha()
+
+            devices: list[PivotDevice] = []
+            async with db.execute(
+                f"SELECT ieee, nwk, status FROM devices_{ver}"
+            ) as cursor:
+                async for ieee, nwk, _status in cursor:
+                    ieee_norm = normalize_ieee(str(ieee))
+                    if nwk == 0:
+                        continue  # Skip coordinator
+
+                    dev_attrs = attrs_by_ieee.get(ieee_norm, {})
+                    manuf = _find_basic_attr(dev_attrs, 0x0004) or "Unknown"
+                    model = _find_basic_attr(dev_attrs, 0x0005) or "Unknown"
+                    sw_ver = _find_basic_attr(dev_attrs, 0x4000)
+
+                    ha_dev = ha_devices_by_ieee.get(ieee_norm, {})
+                    dev_id = ha_dev.get("id", ieee_norm)
+                    entities = ha_entities_by_dev.get(dev_id, [])
+
+                    ep_map = eps_by_ieee.get(ieee_norm, {})
+                    uses_ef00 = any(
+                        0xEF00 in ep.get("in_clusters", [])
+                        or 0xEF00 in ep.get("out_clusters", [])
+                        for ep in ep_map.values()
+                    )
+
+                    quirk_spec = QuirkSpec(
+                        manufacturer=str(manuf),
+                        model=str(model),
+                        ieee_address=ieee_norm,
+                        uses_tuya_ef00=uses_ef00,
+                        endpoints=ep_map,
+                        source_stack=STACK_ZHA,
+                    )
+
+                    devices.append(
+                        PivotDevice(
+                            internal_id=str(dev_id),
+                            ieee_address=ieee_norm,
+                            manufacturer=str(ha_dev.get("manufacturer") or manuf),
+                            model=str(ha_dev.get("model") or model),
+                            sw_version=str(ha_dev.get("sw_version") or sw_ver or "") or None,
+                            original_name=ha_dev.get("name"),
+                            custom_name=ha_dev.get("name_by_user"),
+                            area_name=ha_dev.get("area_name"),
+                            source_domain=STACK_ZHA,
+                            entities=entities,
+                            quirk_spec=quirk_spec,
+                            extra_metadata={"nwk": nwk},
+                        )
+                    )
+            return devices
+        finally:
+            await db.close()
+
+    def _read_ha_registries_for_zha(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, list[PivotEntity]]]:
+        """Extract ZHA device and entity metadata from HA registries."""
+        if self._hass is None:
+            return ({}, {})
+        try:
+            from homeassistant.helpers import (
+                area_registry as ar,
+                device_registry as dr,
+                entity_registry as er,
+            )
+
+            dev_reg = dr.async_get(self._hass)
+            ent_reg = er.async_get(self._hass)
+            area_reg = ar.async_get(self._hass)
+        except Exception:
+            return ({}, {})
+
+        devices_by_ieee: dict[str, dict[str, Any]] = {}
+        entities_by_dev: dict[str, list[PivotEntity]] = {}
+
+        for dev in dev_reg.devices.values():
+            zha_ieee: str | None = None
+            for domain, ident in dev.identifiers:
+                if domain == "zha":
+                    try:
+                        zha_ieee = normalize_ieee(str(ident))
+                    except ValueError:
+                        continue
+            if not zha_ieee:
+                continue
+
+            area_name = None
+            if dev.area_id:
+                area = area_reg.async_get_area(dev.area_id)
+                if area:
+                    area_name = area.name
+
+            devices_by_ieee[zha_ieee] = {
+                "id": dev.id,
+                "name": dev.name,
+                "name_by_user": dev.name_by_user,
+                "manufacturer": dev.manufacturer,
+                "model": dev.model,
+                "sw_version": dev.sw_version,
+                "area_name": area_name,
+            }
+
+            ent_list: list[PivotEntity] = []
+            for ent in er.async_entries_for_device(
+                ent_reg, dev.id, include_disabled_entities=True
+            ):
+                ent_list.append(
+                    PivotEntity(
+                        old_entity_id=ent.entity_id,
+                        unique_id=ent.unique_id,
+                        domain=ent.domain,
+                        device_class=ent.device_class or ent.original_device_class,
+                        unit_of_measurement=ent.unit_of_measurement,
+                        entity_category=(
+                            str(ent.entity_category) if ent.entity_category else None
+                        ),
+                        disabled_by=str(ent.disabled_by) if ent.disabled_by else None,
+                        custom_name=ent.name,
+                        icon=ent.icon,
+                        original_name=ent.original_name,
+                        platform=ent.platform,
+                    )
+                )
+            entities_by_dev[dev.id] = ent_list
+
+        return (devices_by_ieee, entities_by_dev)
+
+    async def inject_network(self, network: PivotNetwork) -> None:
+        """Restore PivotNetwork into zigbee.db (and live zigpy BackupManager if active)."""
+        open_backup = network.to_open_zigbee_backup()
+
+        gateway = self._get_zha_gateway()
+        app = getattr(gateway, "application_controller", None) if gateway else None
+        if app is not None and hasattr(app, "backups"):
+            try:
+                from zigpy.backups import NetworkBackup
+
+                zigpy_backup = NetworkBackup.from_dict(open_backup)
+                await app.backups.restore_backup(zigpy_backup)
+                _LOGGER.info("Restored Open ZigBee Backup directly via zigpy BackupManager")
+                return
+            except Exception as err:
+                _LOGGER.warning(
+                    "Live zigpy restore_backup failed (%s); writing directly to zigbee.db",
+                    err,
+                )
+
+        if not await self.is_available():
+            await self._run_io(self._create_minimal_zha_db_sync)
+
+        db = await self._open_aiosqlite()
+        try:
+            ver = await self._detect_schema_suffix(db)
+            backup_json = json.dumps(open_backup)
+            await db.execute(
+                f"INSERT INTO network_backups_{ver} (id, backup_json) "
+                f"VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM network_backups_{ver}), ?)",
+                (backup_json,),
+            )
+
+            # Upsert devices and node descriptors
+            for node in network.devices_network_table:
+                nwk_int = int(node.nwk_address, 16)
+                await db.execute(
+                    f"INSERT OR REPLACE INTO devices_{ver} (ieee, nwk, status) VALUES (?, ?, ?)",
+                    (node.ieee_address, nwk_int, 2),
+                )
+                if node.node_descriptor:
+                    nd_bytes = bytes.fromhex(node.node_descriptor)
+                    await db.execute(
+                        f"INSERT OR REPLACE INTO node_descriptors_{ver} (ieee, value) VALUES (?, ?)",
+                        (node.ieee_address, nd_bytes),
+                    )
+            await db.commit()
+            _LOGGER.info(
+                "Injected PivotNetwork (%d nodes) into %s",
+                len(network.devices_network_table),
+                self._db_path,
+            )
+        finally:
+            await db.close()
+
+    def _create_minimal_zha_db_sync(self) -> None:
+        """Create a minimal v13 zigbee.db schema if migrating onto a fresh HA instance."""
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS devices_v13 (
+                    ieee TEXT PRIMARY KEY,
+                    nwk INTEGER,
+                    status INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS endpoints_v13 (
+                    ieee TEXT,
+                    endpoint_id INTEGER,
+                    profile_id INTEGER,
+                    device_type INTEGER,
+                    status INTEGER,
+                    PRIMARY KEY (ieee, endpoint_id)
+                );
+                CREATE TABLE IF NOT EXISTS clusters_v13 (
+                    ieee TEXT,
+                    endpoint_id INTEGER,
+                    cluster_type INTEGER,
+                    cluster INTEGER,
+                    PRIMARY KEY (ieee, endpoint_id, cluster_type, cluster)
+                );
+                CREATE TABLE IF NOT EXISTS attributes_cache_v13 (
+                    ieee TEXT,
+                    endpoint_id INTEGER,
+                    cluster INTEGER,
+                    attrid INTEGER,
+                    value BLOB,
+                    last_updated REAL,
+                    PRIMARY KEY (ieee, endpoint_id, cluster, attrid)
+                );
+                CREATE TABLE IF NOT EXISTS node_descriptors_v13 (
+                    ieee TEXT PRIMARY KEY,
+                    value BLOB
+                );
+                CREATE TABLE IF NOT EXISTS network_backups_v13 (
+                    id INTEGER PRIMARY KEY,
+                    backup_json TEXT
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    async def inject_devices(self, devices: list[PivotDevice]) -> None:
+        """Populate ZHA attributes_cache & endpoints so devices are recognized without re-interview."""
+        if not devices:
+            return
+        if not await self.is_available():
+            await self._run_io(self._create_minimal_zha_db_sync)
+
+        db = await self._open_aiosqlite()
+        try:
+            ver = await self._detect_schema_suffix(db)
+            now_ts = datetime.now(UTC).timestamp()
+            for dev in devices:
+                if not dev.ieee_address:
+                    continue
+                nwk_raw = dev.extra_metadata.get("nwk", "fffe")
+                nwk_int = (
+                    nwk_raw
+                    if isinstance(nwk_raw, int)
+                    else int(normalize_pan_id(str(nwk_raw)), 16)
+                )
+                await db.execute(
+                    f"INSERT OR IGNORE INTO devices_{ver} (ieee, nwk, status) VALUES (?, ?, ?)",
+                    (dev.ieee_address, nwk_int, 2),
+                )
+                # Populate Basic cluster manufacturer & model
+                await db.execute(
+                    f"INSERT OR REPLACE INTO attributes_cache_{ver} "
+                    "(ieee, endpoint_id, cluster, attrid, value, last_updated) "
+                    "VALUES (?, 1, 0, 4, ?, ?)",
+                    (dev.ieee_address, dev.manufacturer, now_ts),
+                )
+                await db.execute(
+                    f"INSERT OR REPLACE INTO attributes_cache_{ver} "
+                    "(ieee, endpoint_id, cluster, attrid, value, last_updated) "
+                    "VALUES (?, 1, 0, 5, ?, ?)",
+                    (dev.ieee_address, dev.model, now_ts),
+                )
+                if dev.quirk_spec and dev.quirk_spec.endpoints:
+                    for ep_id, clusters in dev.quirk_spec.endpoints.items():
+                        await db.execute(
+                            f"INSERT OR IGNORE INTO endpoints_{ver} "
+                            "(ieee, endpoint_id, profile_id, device_type, status) "
+                            "VALUES (?, ?, 260, 0, 1)",
+                            (dev.ieee_address, int(ep_id)),
+                        )
+                        for cid in clusters.get("in_clusters", []):
+                            await db.execute(
+                                f"INSERT OR IGNORE INTO clusters_{ver} "
+                                "(ieee, endpoint_id, cluster_type, cluster) VALUES (?, ?, 0, ?)",
+                                (dev.ieee_address, int(ep_id), int(cid)),
+                            )
+                        for cid in clusters.get("out_clusters", []):
+                            await db.execute(
+                                f"INSERT OR IGNORE INTO clusters_{ver} "
+                                "(ieee, endpoint_id, cluster_type, cluster) VALUES (?, ?, 1, ?)",
+                                (dev.ieee_address, int(ep_id), int(cid)),
+                            )
+            await db.commit()
+        finally:
+            await db.close()
+
+    async def update_config_entry_serial_port(self, new_port: str) -> bool:
+        """Update ZHA coordinator serial/socket path in `.storage/core.config_entries`."""
+        entry = self._get_zha_config_entry()
+        if entry is not None and self._hass is not None:
+            new_data = dict(entry.data)
+            device_cfg = dict(new_data.get("device", {}))
+            device_cfg["path"] = new_port
+            new_data["device"] = device_cfg
+            self._hass.config_entries.async_update_entry(entry, data=new_data)
+            return True
+        return False
+
+
+def _find_basic_attr(
+    attrs: dict[tuple[int, int, int], Any], attr_id: int
+) -> Any | None:
+    """Find an attribute on Basic cluster (0x0000) across any endpoint."""
+    for (_ep, cluster, aid), value in attrs.items():
+        if cluster == 0x0000 and aid == attr_id and value not in (None, ""):
+            if isinstance(value, (bytes, bytearray)):
+                return value.decode("utf-8", errors="ignore").strip("\x00")
+            return value
+    return None

@@ -1,0 +1,172 @@
+export_network:
+  name: Export Zigbee Network
+  description: Export network credentials, device table, and HA entity metadata to an encrypted .zbmig archive.
+  fields:
+    source_stack:
+      name: Source Stack
+      description: Zigbee stack to export from (zha, zigbee2mqtt, deconz, zigate, jeedom_zigbee, jeedom_z2m, domoticz, iobroker).
+      required: true
+      default: zha
+      selector:
+        select:
+          options:
+            - zha
+            - zigbee2mqtt
+            - deconz
+            - zigate
+            - jeedom_zigbee
+            - jeedom_z2m
+            - domoticz
+            - iobroker
+    output_path:
+      name: Output File Path
+      description: Destination path for the encrypted .zbmig file.
+      required: true
+      example: "/config/.storage/zigbee_export.zbmig"
+      selector:
+        text:
+    password:
+      name: Encryption Password
+      description: Password used to derive the AES-256-GCM encryption key.
+      required: true
+      selector:
+        text:
+          type: password
+    frame_counter_margin:
+      name: Frame Counter Safety Margin
+      description: Safety increment added to anti-replay frame counters.
+      default: 2500
+      selector:
+        number:
+          min: 500
+          max: 50000
+          mode: box
+    external_archive_path:
+      name: External Box Archive Path
+      description: Optional path to a ZIP/JSON export when exporting from Jeedom, Domoticz, or ioBroker.
+      selector:
+        text:
+
+import_network:
+  name: Import Zigbee Network
+  description: Decrypt a .zbmig archive and inject the network & devices into the target Zigbee stack.
+  fields:
+    bundle_path:
+      name: Archive Path
+      description: Path to the encrypted .zbmig file.
+      required: true
+      example: "/config/.storage/zigbee_export.zbmig"
+      selector:
+        text:
+    password:
+      name: Decryption Password
+      description: Password used to decrypt the .zbmig file.
+      required: true
+      selector:
+        text:
+          type: password
+    target_stack:
+      name: Target Stack
+      description: Target Zigbee stack (zha, zigbee2mqtt, deconz).
+      required: true
+      default: zigbee2mqtt
+      selector:
+        select:
+          options:
+            - zha
+            - zigbee2mqtt
+            - deconz
+    frame_counter_margin:
+      name: Frame Counter Safety Margin
+      default: 2500
+      selector:
+        number:
+          min: 500
+          max: 50000
+          mode: box
+    auto_generate_quirks:
+      name: Auto-generate Quirks/Converters
+      default: true
+      selector:
+        boolean:
+
+remap_entities:
+  name: Remap Entities
+  description: Migrate and remap Home Assistant entities and devices from a source stack or proprietary hub to a target stack.
+  fields:
+    source_stack:
+      name: Source Stack or Hub
+      required: true
+      default: zha
+      selector:
+        text:
+    target_stack:
+      name: Target Stack
+      required: true
+      default: zigbee2mqtt
+      selector:
+        select:
+          options:
+            - zha
+            - zigbee2mqtt
+            - deconz
+    keep_legacy:
+      name: Keep Legacy Entities
+      description: Rename colliding legacy entities with _legacy suffix and disable them instead of deleting.
+      default: true
+      selector:
+        boolean:
+
+generate_quirk:
+  name: Generate ZHA Quirk or Z2M Converter
+  description: Generate a ZHA v2 QuirkBuilder Python file or a Zigbee2MQTT modernExtend JS converter.
+  fields:
+    target_stack:
+      name: Target Stack
+      required: true
+      default: zha
+      selector:
+        select:
+          options:
+            - zha
+            - zigbee2mqtt
+    manufacturer:
+      name: Manufacturer
+      required: true
+      example: "_TZE200_ztc6ggyl"
+      selector:
+        text:
+    model:
+      name: Model
+      required: true
+      example: "TS0601"
+      selector:
+        text:
+    ieee_address:
+      name: Device IEEE Address
+      selector:
+        text:
+    role_assignments:
+      name: DataPoint Role Assignments
+      description: Mapping of Tuya DP ID to HA role (e.g., {"1": "presence", "104": "illuminance"}).
+      selector:
+        object:
+
+start_dp_sniffer:
+  name: Start Tuya 0xEF00 DP Sniffer
+  description: Listen for raw Tuya 0xEF00 DataPoints on a specific device IEEE address.
+  fields:
+    ieee_address:
+      name: Device IEEE Address
+      required: true
+      example: "a4:c1:38:12:34:56:78:90"
+      selector:
+        text:
+    duration_seconds:
+      name: Sniffing Duration (seconds)
+      default: 30
+      selector:
+        number:
+          min: 5
+          max: 300
+          mode: box

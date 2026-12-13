@@ -1,0 +1,34 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Zigbee Universal Migrator",
+        "description": "Configurez les piles Zigbee source/cible, le port du coordinateur et la marge de sécurité anti-rejeu.",
+        "data": {
+          "source_stack": "Pile Zigbee Source",
+          "target_stack": "Pile Zigbee Cible",
+          "coordinator_port": "Port Série / Réseau du Coordinateur",
+          "frame_counter_margin": "Marge de sécurité Frame Counter",
+          "auto_generate_quirks": "Générer automatiquement les Quirks ZHA / Converters Z2M"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Une seule instance de Zigbee Universal Migrator est autorisée."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options de Migration",
+        "description": "Ajustez la marge anti-rejeu, la génération de Quirks et la conservation des anciennes entités.",
+        "data": {
+          "frame_counter_margin": "Marge de sécurité Frame Counter",
+          "auto_generate_quirks": "Générer automatiquement les Quirks ZHA / Converters Z2M",
+          "keep_legacy_entities": "Conserver les anciennes entités (renommer et désactiver au lieu de supprimer)",
+          "legacy_suffix": "Suffixe des entités archivées"
+        }
+      }
+    }
+  }
+}
