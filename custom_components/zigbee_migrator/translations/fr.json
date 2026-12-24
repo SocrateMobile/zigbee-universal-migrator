@@ -3,15 +3,20 @@
     "step": {
       "user": {
         "title": "Zigbee Universal Migrator",
-        "description": "Configurez les piles Zigbee source/cible, le port du coordinateur et la marge de sécurité anti-rejeu.",
+        "description": "Configurez les piles Zigbee source/cible, le coordinateur USB ou RJ45/Wi-Fi et la marge de sécurité anti-rejeu.",
         "data": {
           "source_stack": "Pile Zigbee Source",
           "target_stack": "Pile Zigbee Cible",
-          "coordinator_port": "Port Série / Réseau du Coordinateur",
+          "coordinator_port": "Coordinateur détecté (USB / Réseau)",
+          "custom_coordinator_url": "Chemin ou URL réseau personnalisée (socket://ip:port)",
+          "baudrate": "Vitesse série (Baudrate)",
           "frame_counter_margin": "Marge de sécurité Frame Counter",
           "auto_generate_quirks": "Générer automatiquement les Quirks ZHA / Converters Z2M"
         }
       }
+    },
+    "error": {
+      "invalid_coordinator_url": "Chemin ou URL invalide (attendu : /dev/... ou socket://ip:port)."
     },
     "abort": {
       "single_instance_allowed": "Une seule instance de Zigbee Universal Migrator est autorisée."
@@ -20,15 +25,25 @@
   "options": {
     "step": {
       "init": {
-        "title": "Options de Migration",
-        "description": "Ajustez la marge anti-rejeu, la génération de Quirks et la conservation des anciennes entités.",
+        "title": "Options de Migration & Coordinateurs",
+        "description": "Ajustez le matériel coordinateur, les URLs réseau (SLZB-06, UZG-01, TubeZB...), la marge anti-rejeu et la gestion des entités.",
         "data": {
+          "source_stack": "Pile Zigbee Source par défaut",
+          "target_stack": "Pile Zigbee Cible par défaut",
+          "coordinator_port": "Port du coordinateur actif",
+          "network_coordinators": "Coordinateurs RJ45 / Wi-Fi (socket://ip:port séparés par des virgules)",
+          "baudrate": "Vitesse série (Baudrate)",
           "frame_counter_margin": "Marge de sécurité Frame Counter",
           "auto_generate_quirks": "Générer automatiquement les Quirks ZHA / Converters Z2M",
+          "auto_backup_before_migrate": "Créer automatiquement un snapshot avant chaque migration",
+          "auto_update_coordinator_port": "Mettre à jour automatiquement le port de la pile cible",
           "keep_legacy_entities": "Conserver les anciennes entités (renommer et désactiver au lieu de supprimer)",
           "legacy_suffix": "Suffixe des entités archivées"
         }
       }
+    },
+    "error": {
+      "invalid_coordinator_url": "URL de coordinateur réseau invalide (attendu : socket://ip:port ou tcp://ip:port)."
     }
   }
 }

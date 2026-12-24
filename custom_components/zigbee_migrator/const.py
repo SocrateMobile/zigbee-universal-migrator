@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "zigbee_migrator"
-VERSION: Final = "1.3.7"
+VERSION: Final = "1.4.0"
 
 # Storage & Paths
 BACKUP_DIR_NAME: Final = "zigbee_migrator_backups"
@@ -90,13 +90,19 @@ DECONZ_ADDON_SLUG: Final = "core_deconz"
 CONF_SOURCE_STACK: Final = "source_stack"
 CONF_TARGET_STACK: Final = "target_stack"
 CONF_COORDINATOR_PORT: Final = "coordinator_port"
+CONF_CUSTOM_COORDINATOR_URL: Final = "custom_coordinator_url"
+CONF_NETWORK_COORDINATORS: Final = "network_coordinators"
+CONF_BAUDRATE: Final = "baudrate"
 CONF_FRAME_COUNTER_MARGIN: Final = "frame_counter_margin"
 CONF_LEGACY_SUFFIX: Final = "legacy_suffix"
 CONF_AUTO_GENERATE_QUIRKS: Final = "auto_generate_quirks"
 CONF_KEEP_LEGACY_ENTITIES: Final = "keep_legacy_entities"
+CONF_AUTO_BACKUP_BEFORE_MIGRATE: Final = "auto_backup_before_migrate"
+CONF_AUTO_UPDATE_COORDINATOR_PORT: Final = "auto_update_coordinator_port"
 
 DEFAULT_FRAME_COUNTER_MARGIN: Final = FRAME_COUNTER_SAFETY_MARGIN
 DEFAULT_LEGACY_SUFFIX: Final = "_legacy"
+DEFAULT_BAUDRATE: Final = 115200
 
 # Services
 SERVICE_EXPORT_NETWORK: Final = "export_network"

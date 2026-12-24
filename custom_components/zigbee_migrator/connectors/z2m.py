@@ -523,3 +523,26 @@ class Z2MConnector(BaseRadioConnector):
 
         await self._write_z2m_devices_map(cfg, cfg_devices)
         await self._write_database_lines(list(by_ieee.values()))
+
+    async def update_configuration_serial(
+        self,
+        new_port: str,
+        adapter: str | None = None,
+        baudrate: int | None = None,
+    ) -> bool:
+        """Update Z2M `serial.port`, `serial.adapter`, and `serial.baudrate` atomically."""
+        if not await self._run_io(self._cfg_path.exists):
+            return False
+        cfg = await self._read_z2m_config()
+        serial_cfg = cfg.get("serial")
+        if not isinstance(serial_cfg, dict):
+            serial_cfg = {}
+        serial_cfg["port"] = new_port
+        if adapter and adapter != "unknown":
+            serial_cfg["adapter"] = adapter
+        if baudrate:
+            serial_cfg["baudrate"] = int(baudrate)
+        cfg["serial"] = serial_cfg
+        await self._write_z2m_config(cfg)
+        _LOGGER.info("Updated Z2M serial configuration to port=%s adapter=%s", new_port, adapter)
+        return True

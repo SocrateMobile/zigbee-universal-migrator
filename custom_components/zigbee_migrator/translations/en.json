@@ -3,15 +3,20 @@
     "step": {
       "user": {
         "title": "Zigbee Universal Migrator",
-        "description": "Configure default migration stacks, coordinator hardware, and anti-replay safety margin.",
+        "description": "Configure default migration stacks, USB or RJ45/Wi-Fi coordinator hardware, and anti-replay safety margin.",
         "data": {
           "source_stack": "Source Zigbee Stack",
           "target_stack": "Target Zigbee Stack",
-          "coordinator_port": "Coordinator Serial / Network Port",
+          "coordinator_port": "Detected Coordinator (USB / Network)",
+          "custom_coordinator_url": "Custom Coordinator Path or Network URL (socket://ip:port)",
+          "baudrate": "Serial Baudrate",
           "frame_counter_margin": "Frame Counter Safety Margin",
           "auto_generate_quirks": "Automatically generate ZHA Quirks / Z2M Converters"
         }
       }
+    },
+    "error": {
+      "invalid_coordinator_url": "Invalid coordinator path or URL (expected /dev/... or socket://ip:port)."
     },
     "abort": {
       "single_instance_allowed": "Only a single instance of Zigbee Universal Migrator is allowed."
@@ -20,15 +25,25 @@
   "options": {
     "step": {
       "init": {
-        "title": "Migration Options",
-        "description": "Tune anti-replay safety margin, quirk generation, and legacy entity preservation.",
+        "title": "Migration & Coordinator Options",
+        "description": "Tune coordinator hardware, network URLs (SLZB-06, UZG-01, TubeZB...), anti-replay safety margin, and entity behavior.",
         "data": {
+          "source_stack": "Default Source Zigbee Stack",
+          "target_stack": "Default Target Zigbee Stack",
+          "coordinator_port": "Active Coordinator Port",
+          "network_coordinators": "RJ45 / Wi-Fi Coordinators (comma-separated socket://ip:port)",
+          "baudrate": "Serial Baudrate",
           "frame_counter_margin": "Frame Counter Safety Margin",
           "auto_generate_quirks": "Automatically generate ZHA Quirks / Z2M Converters",
+          "auto_backup_before_migrate": "Always create pre-migration snapshot automatically",
+          "auto_update_coordinator_port": "Auto-update target stack coordinator port when migrating",
           "keep_legacy_entities": "Preserve legacy entities (rename & disable instead of deleting)",
           "legacy_suffix": "Legacy Entity Suffix"
         }
       }
+    },
+    "error": {
+      "invalid_coordinator_url": "Invalid network coordinator URL (expected socket://ip:port or tcp://ip:port)."
     }
   }
 }

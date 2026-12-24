@@ -12,10 +12,32 @@ from homeassistant.core import HomeAssistant, callback
 
 from .backup_manager import BackupManager
 from .connectors import ProprietaryHubConnector
-from .const import DEFAULT_FRAME_COUNTER_MARGIN, DOMAIN, STACK_Z2M, STACK_ZHA
+from .const import (
+    CONF_AUTO_BACKUP_BEFORE_MIGRATE,
+    CONF_AUTO_GENERATE_QUIRKS,
+    CONF_AUTO_UPDATE_COORDINATOR_PORT,
+    CONF_BAUDRATE,
+    CONF_COORDINATOR_PORT,
+    CONF_FRAME_COUNTER_MARGIN,
+    CONF_KEEP_LEGACY_ENTITIES,
+    CONF_LEGACY_SUFFIX,
+    CONF_NETWORK_COORDINATORS,
+    CONF_SOURCE_STACK,
+    CONF_TARGET_STACK,
+    DEFAULT_BAUDRATE,
+    DEFAULT_FRAME_COUNTER_MARGIN,
+    DEFAULT_LEGACY_SUFFIX,
+    DOMAIN,
+    STACK_Z2M,
+    STACK_ZHA,
+)
 from .coordinator_hw import (
     async_discover_coordinators,
+    async_probe_tcp_coordinator,
+    build_network_coordinator_device,
     check_ieee_migration_compatibility,
+    get_signature_catalog_summary,
+    normalize_socket_url,
 )
 from .engine import ETLOrchestrator, GuidedPairingEngine, QuirkGenerator
 from .models import QuirkSpec
@@ -43,6 +65,9 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_wizard_source_devices)
     websocket_api.async_register_command(hass, ws_wizard_prepare_conversions)
     websocket_api.async_register_command(hass, ws_system_restart)
+    websocket_api.async_register_command(hass, ws_coordinator_probe)
+    websocket_api.async_register_command(hass, ws_coordinator_apply)
+    websocket_api.async_register_command(hass, ws_settings_update)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "zigbee_migrator/audit"})
@@ -52,11 +77,40 @@ async def ws_audit(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return detected coordinators, available Zigbee stacks, proprietary hubs, and snapshots."""
-    orchestrator: ETLOrchestrator = _get_runtime(hass)["orchestrator"]
-    backup_mgr: BackupManager = _get_runtime(hass)["backup_manager"]
+    """Return detected coordinators, available Zigbee stacks, proprietary hubs, settings, and snapshots."""
+    runtime = _get_runtime(hass)
+    orchestrator: ETLOrchestrator = runtime["orchestrator"]
+    backup_mgr: BackupManager = runtime["backup_manager"]
+    entry = runtime.get("entry")
 
-    coordinators = await async_discover_coordinators(hass)
+    extra_urls: list[str] = []
+    settings: dict[str, Any] = {
+        CONF_SOURCE_STACK: STACK_ZHA,
+        CONF_TARGET_STACK: STACK_Z2M,
+        CONF_COORDINATOR_PORT: "auto",
+        CONF_NETWORK_COORDINATORS: "",
+        CONF_BAUDRATE: DEFAULT_BAUDRATE,
+        CONF_FRAME_COUNTER_MARGIN: DEFAULT_FRAME_COUNTER_MARGIN,
+        CONF_AUTO_GENERATE_QUIRKS: True,
+        CONF_AUTO_BACKUP_BEFORE_MIGRATE: True,
+        CONF_AUTO_UPDATE_COORDINATOR_PORT: False,
+        CONF_KEEP_LEGACY_ENTITIES: True,
+        CONF_LEGACY_SUFFIX: DEFAULT_LEGACY_SUFFIX,
+    }
+    if entry is not None:
+        merged = {**(entry.data or {}), **(entry.options or {})}
+        for key in settings:
+            if key in merged:
+                settings[key] = merged[key]
+        raw_net = settings.get(CONF_NETWORK_COORDINATORS, "")
+        if isinstance(raw_net, str):
+            extra_urls = [x.strip() for x in raw_net.split(",") if x.strip()]
+        elif isinstance(raw_net, list):
+            extra_urls = [str(x).strip() for x in raw_net if str(x).strip()]
+
+    coordinators = await async_discover_coordinators(
+        hass, extra_socket_urls=extra_urls, probe_network=True
+    )
     stacks: dict[str, bool] = {}
     for stack in (STACK_ZHA, STACK_Z2M, "deconz", "zigate"):
         conn = orchestrator.get_radio_connector(stack)
@@ -74,6 +128,8 @@ async def ws_audit(
         msg["id"],
         {
             "coordinators": [c.to_dict() for c in coordinators],
+            "signature_catalog": get_signature_catalog_summary(),
+            "settings": settings,
             "available_stacks": stacks,
             "proprietary_devices_count": len(hub_devices),
             "proprietary_domains": proprietary_domains,
@@ -506,3 +562,151 @@ async def ws_system_restart(
         return
     await hass.services.async_call("homeassistant", "restart", blocking=False)
     connection.send_result(msg["id"], {"restarting": True})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "zigbee_migrator/coordinator/probe",
+        vol.Required("url"): str,
+        vol.Optional("label"): str,
+        vol.Optional("save", default=True): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_coordinator_probe(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Probe a network RJ45/Wi-Fi coordinator (`socket://ip:port`) and optionally save it."""
+    norm = normalize_socket_url(msg["url"])
+    if not norm:
+        connection.send_error(
+            msg["id"],
+            "invalid_url",
+            "URL invalide : utilisez le format socket://IP:PORT (ex: socket://192.168.1.50:6638).",
+        )
+        return
+
+    host_port = norm.replace("socket://", "")
+    host, port_str = host_port.rsplit(":", 1)
+    reachable = await async_probe_tcp_coordinator(host, int(port_str))
+    dev = build_network_coordinator_device(
+        norm, reachable=reachable, custom_label=msg.get("label")
+    )
+
+    if msg.get("save", True):
+        entry = _get_runtime(hass).get("entry")
+        if entry is not None:
+            opts = dict(entry.options or {})
+            raw_net = opts.get(CONF_NETWORK_COORDINATORS) or (entry.data or {}).get(
+                CONF_NETWORK_COORDINATORS, ""
+            )
+            existing = (
+                [x.strip() for x in raw_net.split(",") if x.strip()]
+                if isinstance(raw_net, str)
+                else [str(x).strip() for x in raw_net if str(x).strip()]
+            )
+            if norm not in existing:
+                existing.append(norm)
+            opts[CONF_NETWORK_COORDINATORS] = ", ".join(existing)
+            hass.config_entries.async_update_entry(entry, options=opts)
+
+    connection.send_result(
+        msg["id"],
+        {"coordinator": dev.to_dict() if dev else None, "reachable": reachable},
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "zigbee_migrator/coordinator/apply",
+        vol.Required("target_stack"): str,
+        vol.Required("port"): str,
+        vol.Optional("adapter"): str,
+        vol.Optional("baudrate"): int,
+    }
+)
+@websocket_api.async_response
+async def ws_coordinator_apply(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Apply a coordinator port/adapter/baudrate to ZHA or Zigbee2MQTT (admin only)."""
+    if connection.user is not None and not connection.user.is_admin:
+        connection.send_error(
+            msg["id"], "unauthorized", "Droits administrateur requis."
+        )
+        return
+
+    runtime = _get_runtime(hass)
+    orchestrator: ETLOrchestrator = runtime["orchestrator"]
+    backup_mgr: BackupManager = runtime["backup_manager"]
+    await backup_mgr.async_create_snapshot(f"apply_port_{msg['target_stack']}")
+
+    target = msg["target_stack"]
+    port = msg["port"].strip()
+    updated = False
+    if target == STACK_ZHA:
+        conn = orchestrator.get_radio_connector(STACK_ZHA)
+        updated = await conn.update_config_entry_serial_port(port)  # type: ignore[attr-defined]
+    elif target == STACK_Z2M:
+        conn = orchestrator.get_radio_connector(STACK_Z2M)
+        updated = await conn.update_configuration_serial(  # type: ignore[attr-defined]
+            port, adapter=msg.get("adapter"), baudrate=msg.get("baudrate")
+        )
+    else:
+        connection.send_error(
+            msg["id"],
+            "unsupported_stack",
+            f"Mise à jour de port non supportée pour {target}.",
+        )
+        return
+
+    connection.send_result(msg["id"], {"updated": updated, "port": port, "target_stack": target})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "zigbee_migrator/settings/update",
+        vol.Required("settings"): dict,
+    }
+)
+@websocket_api.async_response
+async def ws_settings_update(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Persist refined integration settings into ConfigEntry options (admin only)."""
+    if connection.user is not None and not connection.user.is_admin:
+        connection.send_error(
+            msg["id"], "unauthorized", "Droits administrateur requis."
+        )
+        return
+
+    entry = _get_runtime(hass).get("entry")
+    if entry is None:
+        connection.send_error(msg["id"], "not_ready", "Intégration non initialisée.")
+        return
+
+    allowed_keys = {
+        CONF_SOURCE_STACK,
+        CONF_TARGET_STACK,
+        CONF_COORDINATOR_PORT,
+        CONF_NETWORK_COORDINATORS,
+        CONF_BAUDRATE,
+        CONF_FRAME_COUNTER_MARGIN,
+        CONF_AUTO_GENERATE_QUIRKS,
+        CONF_AUTO_BACKUP_BEFORE_MIGRATE,
+        CONF_AUTO_UPDATE_COORDINATOR_PORT,
+        CONF_KEEP_LEGACY_ENTITIES,
+        CONF_LEGACY_SUFFIX,
+    }
+    opts = dict(entry.options or {})
+    for k, v in (msg.get("settings") or {}).items():
+        if k in allowed_keys:
+            opts[k] = v
+    hass.config_entries.async_update_entry(entry, options=opts)
+    connection.send_result(msg["id"], {"saved": True, "settings": opts})

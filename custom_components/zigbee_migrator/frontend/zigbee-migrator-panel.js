@@ -59,6 +59,11 @@ class ZigbeeMigratorPanel extends HTMLElement {
     this._extArchivePath = "";
     this._autoDownloadBackup = true;
     this._lastRestoreResult = null;
+    this._netCoordUrl = "";
+    this._netCoordLabel = "";
+    this._sourceChip = "unknown";
+    this._targetChip = "unknown";
+    this._settings = null;
 
     // Guided Mode (Wizard) state
     this._wizardOpen = false;
@@ -159,9 +164,104 @@ class ZigbeeMigratorPanel extends HTMLElement {
     this._render();
     try {
       this._audit = await this._ws("zigbee_migrator/audit");
+      const s = this._audit?.settings;
+      if (s && !this._settings) {
+        this._srcStack = s.source_stack || this._srcStack;
+        this._tgtStack = s.target_stack || this._tgtStack;
+        this._margin = s.frame_counter_margin ?? this._margin;
+        this._autoQuirks = s.auto_generate_quirks ?? this._autoQuirks;
+        this._autoDownloadBackup = s.auto_backup_before_migrate ?? this._autoDownloadBackup;
+      }
+      if (s) {
+        this._settings = { ...s };
+      }
+      const coords = this._audit?.coordinators || [];
+      if (coords.length && this._sourceChip === "unknown") {
+        this._sourceChip = coords[0].chip_family || "unknown";
+        this._targetChip = coords[coords.length - 1].chip_family || this._sourceChip;
+      }
     } catch (err) {
       this._showToast(`Erreur audit : ${err?.message || err}`);
     } finally {
+      this._busy = false;
+      this._render();
+    }
+  }
+
+  async _probeNetworkCoordinator() {
+    const url = (this._netCoordUrl || "").trim();
+    if (!url) {
+      this._showToast("Entrez une URL socket://IP:PORT (ex: socket://192.168.1.50:6638).");
+      return;
+    }
+    this._busy = true;
+    this._render();
+    try {
+      const res = await this._ws("zigbee_migrator/coordinator/probe", {
+        url,
+        ...(this._netCoordLabel ? { label: this._netCoordLabel } : {}),
+        save: true,
+      });
+      const label = res.coordinator?.model || url;
+      this._showToast(
+        res.reachable
+          ? `Coordinateur réseau joignable et enregistré : ${label}`
+          : `Coordinateur enregistré (${label}), mais port TCP non joignable actuellement.`
+      );
+      this._netCoordUrl = "";
+      this._netCoordLabel = "";
+      await this._loadAudit();
+    } catch (err) {
+      this._showToast(`Erreur test réseau : ${err?.message || err}`);
+      this._busy = false;
+      this._render();
+    }
+  }
+
+  async _applyCoordinatorPort(targetStack, port, adapter, baudrate) {
+    if (!confirm(`Appliquer le coordinateur "${port}" à ${targetStack.toUpperCase()} ? Un snapshot de sécurité sera créé.`)) {
+      return;
+    }
+    this._busy = true;
+    this._render();
+    try {
+      const res = await this._ws("zigbee_migrator/coordinator/apply", {
+        target_stack: targetStack,
+        port,
+        ...(adapter && adapter !== "unknown" ? { adapter } : {}),
+        ...(baudrate ? { baudrate: Number(baudrate) } : {}),
+      });
+      this._showToast(
+        res.updated
+          ? `Port mis à jour pour ${targetStack.toUpperCase()} (${port}). Redémarrez Home Assistant / Z2M.`
+          : `Aucune configuration ${targetStack.toUpperCase()} trouvée à mettre à jour.`
+      );
+    } catch (err) {
+      this._showToast(`Erreur application port : ${err?.message || err}`);
+    } finally {
+      this._busy = false;
+      this._render();
+    }
+  }
+
+  async _saveSettings() {
+    if (!this._settings) return;
+    this._busy = true;
+    this._render();
+    try {
+      const res = await this._ws("zigbee_migrator/settings/update", {
+        settings: this._settings,
+      });
+      this._settings = res.settings || this._settings;
+      this._srcStack = this._settings.source_stack || this._srcStack;
+      this._tgtStack = this._settings.target_stack || this._tgtStack;
+      this._margin = this._settings.frame_counter_margin ?? this._margin;
+      this._autoQuirks = this._settings.auto_generate_quirks ?? this._autoQuirks;
+      this._autoDownloadBackup = this._settings.auto_backup_before_migrate ?? this._autoDownloadBackup;
+      this._showToast("Réglages enregistrés avec succès.");
+      await this._loadAudit();
+    } catch (err) {
+      this._showToast(`Erreur sauvegarde réglages : ${err?.message || err}`);
       this._busy = false;
       this._render();
     }
@@ -174,6 +274,8 @@ class ZigbeeMigratorPanel extends HTMLElement {
       this._diff = await this._ws("zigbee_migrator/diff", {
         source_stack: this._srcStack,
         target_stack: this._tgtStack,
+        source_chip: this._sourceChip || "unknown",
+        target_chip: this._targetChip || "unknown",
       });
       this._showToast("Aperçu & compatibilité matérielle calculés");
     } catch (err) {
@@ -490,22 +592,77 @@ class ZigbeeMigratorPanel extends HTMLElement {
       </div>
 
       <div class="card" style="margin-top:16px;">
-        <h3 style="margin:0 0 8px;">Matériel & Coordinateurs USB / Réseau</h3>
+        <h3 style="margin:0 0 8px;">Matériel & Coordinateurs USB / RJ45 / Wi-Fi</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Nom</th><th>Chemin</th><th>Puce</th><th>Spoofing IEEE</th></tr></thead>
+            <thead><tr><th>Modèle & Fabricant</th><th>Transport</th><th>Chemin / URL</th><th>Puce / Adaptateur</th><th>Spoofing IEEE</th><th>Actions</th></tr></thead>
             <tbody>
-              ${coords.length ? coords.map((c) => `
+              ${coords.length ? coords.map((c) => {
+                const transportLabel =
+                  c.transport === "usb_ethernet_wifi" ? "USB / RJ45 / Wi-Fi" :
+                  c.transport === "ethernet_wifi" ? "RJ45 / Wi-Fi" :
+                  c.transport === "wifi" ? "Wi-Fi" :
+                  c.transport === "gpio_uart" ? "GPIO UART" : "USB";
+                const reachHtml = c.is_network
+                  ? (c.reachable === true
+                      ? ' <span class="pill-ok">En ligne</span>'
+                      : (c.reachable === false ? ' <span class="pill-ko">Hors ligne</span>' : ""))
+                  : "";
+                return `
                 <tr>
-                  <td>${_escapeHtml(c.name)}</td>
+                  <td>
+                    <strong>${_escapeHtml(c.model || c.name)}</strong>
+                    <div class="sub">${_escapeHtml(c.manufacturer || "Inconnu")}${c.vid_pid ? ` • VID:PID <code>${_escapeHtml(c.vid_pid)}</code>` : ""}</div>
+                  </td>
+                  <td><span class="pill-ok">${_escapeHtml(transportLabel)}</span>${reachHtml}</td>
                   <td><code>${_escapeHtml(c.path)}</code></td>
-                  <td><code>${_escapeHtml(c.chip_family)}</code></td>
+                  <td>
+                    <code>${_escapeHtml(c.chip_family)}</code>
+                    <div class="sub">${_escapeHtml(c.adapter || "—")} • ${_escapeHtml(c.baudrate || 115200)} bps</div>
+                  </td>
                   <td>${c.supports_ieee_write ? '<span class="pill-ok">Supporté</span>' : '<span class="sub">Non requis / EEPROM</span>'}</td>
-                </tr>
-              `).join("") : '<tr><td colspan="4" class="sub">Aucun coordinateur série détecté localement.</td></tr>'}
+                  <td>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button class="btn-apply-port" data-stack="zha" data-port="${_escapeHtml(c.path)}" data-adapter="${_escapeHtml(c.adapter || "")}" data-baud="${_escapeHtml(c.baudrate || 115200)}" ${this._busy ? "disabled" : ""}>→ ZHA</button>
+                      <button class="btn-apply-port" data-stack="zigbee2mqtt" data-port="${_escapeHtml(c.path)}" data-adapter="${_escapeHtml(c.adapter || "")}" data-baud="${_escapeHtml(c.baudrate || 115200)}" ${this._busy ? "disabled" : ""}>→ Z2M</button>
+                    </div>
+                  </td>
+                </tr>`;
+              }).join("") : '<tr><td colspan="6" class="sub">Aucun coordinateur détecté localement. Ajoutez un coordinateur réseau ci-dessous.</td></tr>'}
             </tbody>
           </table>
         </div>
+
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.08);">
+          <div class="kpi-label" style="margin-bottom:6px;">Ajouter / Tester un coordinateur RJ45 PoE ou Wi-Fi (SLZB-06, UZG-01, TubeZB, ZBBridge, ZiGate WiFi)</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input id="inp-net-coord-url" type="text" placeholder="socket://192.168.1.50:6638" value="${_escapeHtml(this._netCoordUrl)}" style="min-width:240px;flex:1;" />
+            <input id="inp-net-coord-label" type="text" placeholder="Nom personnalisé (ex: SLZB-06 Salon)" value="${_escapeHtml(this._netCoordLabel)}" style="min-width:200px;flex:1;" />
+            <button id="btn-probe-net-coord" class="primary" ${this._busy ? "disabled" : ""}>Tester & Enregistrer</button>
+          </div>
+        </div>
+
+        ${(a.signature_catalog || []).length ? `
+          <details style="margin-top:12px;">
+            <summary style="cursor:pointer;font-size:12px;color:#8b949e;">Voir le catalogue complet des ${(a.signature_catalog || []).length} signatures matérielles reconnues (USB & RJ45/Wi-Fi)</summary>
+            <div class="table-wrap" style="margin-top:8px;max-height:260px;overflow:auto;">
+              <table>
+                <thead><tr><th>Fabricant</th><th>Modèle</th><th>Transport</th><th>Puce / Adaptateur</th><th>Port / Baudrate</th></tr></thead>
+                <tbody>
+                  ${(a.signature_catalog || []).map((s) => `
+                    <tr>
+                      <td>${_escapeHtml(s.manufacturer)}</td>
+                      <td><strong>${_escapeHtml(s.model)}</strong></td>
+                      <td><code>${_escapeHtml(s.transport)}</code></td>
+                      <td><code>${_escapeHtml(s.chip_family)}</code> (${_escapeHtml(s.adapter)})</td>
+                      <td>${s.default_port ? `TCP ${s.default_port}` : "USB/UART"} • ${s.default_baudrate} bps</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        ` : ""}
       </div>
 
       <div class="card" style="margin-top:16px;">
@@ -574,6 +731,18 @@ class ZigbeeMigratorPanel extends HTMLElement {
           <div>
             <div class="kpi-label">Archive externe (Jeedom/Domoticz/ioBroker)</div>
             <input id="inp-ext" type="text" placeholder="/config/backup.zip (optionnel)" value="${_escapeHtml(this._extArchivePath)}" style="width:100%;margin-top:6px;" />
+          </div>
+          <div>
+            <div class="kpi-label">Puce Source (Analyse IEEE)</div>
+            <select id="sel-src-chip" style="width:100%;margin-top:6px;">
+              ${["unknown", "ti_znp", "silabs_ezsp", "deconz_conbee", "zigate"].map((ch) => `<option value="${ch}" ${this._sourceChip === ch ? "selected" : ""}>${ch}</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <div class="kpi-label">Puce Cible (Analyse IEEE)</div>
+            <select id="sel-tgt-chip" style="width:100%;margin-top:6px;">
+              ${["unknown", "ti_znp", "silabs_ezsp", "deconz_conbee", "zigate"].map((ch) => `<option value="${ch}" ${this._targetChip === ch ? "selected" : ""}>${ch}</option>`).join("")}
+            </select>
           </div>
         </div>
         <div style="margin-top:14px;">
@@ -747,6 +916,83 @@ class ZigbeeMigratorPanel extends HTMLElement {
     `;
   }
 
+  _renderSettingsTab() {
+    const s = this._settings || {};
+    const coords = this._audit?.coordinators || [];
+    const stackOpts = ["zha", "zigbee2mqtt", "deconz", "zigate", "jeedom_zigbee", "jeedom_z2m", "domoticz", "iobroker"];
+    const tgtOpts = ["zha", "zigbee2mqtt", "deconz"];
+    const baudOpts = [38400, 57600, 115200, 230400, 460800, 921600];
+
+    return `
+      <div class="card">
+        <h3 style="margin:0 0 12px;">Réglages avancés de l'intégration & Coordinateurs</h3>
+        <div class="grid">
+          <div>
+            <div class="kpi-label">Pile Source par défaut</div>
+            <select id="set-src-stack" style="width:100%;margin-top:6px;">
+              ${stackOpts.map((st) => `<option value="${st}" ${s.source_stack === st ? "selected" : ""}>${st}</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <div class="kpi-label">Pile Cible par défaut</div>
+            <select id="set-tgt-stack" style="width:100%;margin-top:6px;">
+              ${tgtOpts.map((st) => `<option value="${st}" ${s.target_stack === st ? "selected" : ""}>${st}</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <div class="kpi-label">Coordinateur actif</div>
+            <select id="set-coord-port" style="width:100%;margin-top:6px;">
+              <option value="auto" ${(s.coordinator_port || "auto") === "auto" ? "selected" : ""}>Auto-détection / Manuel</option>
+              ${coords.map((c) => `<option value="${_escapeHtml(c.path)}" ${s.coordinator_port === c.path ? "selected" : ""}>${_escapeHtml(c.manufacturer)} — ${_escapeHtml(c.model)} (${_escapeHtml(c.path)})</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <div class="kpi-label">Vitesse série (Baudrate)</div>
+            <select id="set-baudrate" style="width:100%;margin-top:6px;">
+              ${baudOpts.map((b) => `<option value="${b}" ${Number(s.baudrate || 115200) === b ? "selected" : ""}>${b} bps</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <div class="kpi-label">Marge Frame Counter (anti-rejeu)</div>
+            <input id="set-margin" type="number" min="500" max="50000" value="${_escapeHtml(s.frame_counter_margin ?? 2500)}" style="width:100%;margin-top:6px;" />
+          </div>
+          <div>
+            <div class="kpi-label">Suffixe des entités archivées</div>
+            <input id="set-legacy-suffix" type="text" value="${_escapeHtml(s.legacy_suffix ?? "_legacy")}" style="width:100%;margin-top:6px;" />
+          </div>
+        </div>
+
+        <div style="margin-top:14px;">
+          <div class="kpi-label">Coordinateurs RJ45 / Wi-Fi enregistrés (socket://ip:port séparés par des virgules)</div>
+          <input id="set-net-coords" type="text" placeholder="socket://192.168.1.50:6638, socket://192.168.1.51:6638" value="${_escapeHtml(s.network_coordinators || "")}" style="width:100%;margin-top:6px;" />
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:14px;font-size:13px;">
+          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="set-auto-quirks" type="checkbox" ${s.auto_generate_quirks !== false ? "checked" : ""} />
+            Générer automatiquement les Quirks ZHA v2 / Converters Z2M lors des migrations
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="set-auto-backup" type="checkbox" ${s.auto_backup_before_migrate !== false ? "checked" : ""} />
+            Télécharger / créer automatiquement une sauvegarde avant chaque migration
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="set-auto-port" type="checkbox" ${s.auto_update_coordinator_port ? "checked" : ""} />
+            Mettre à jour automatiquement le port série/réseau de la pile cible
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="set-keep-legacy" type="checkbox" ${s.keep_legacy_entities !== false ? "checked" : ""} />
+            Conserver les anciennes entités (renommer avec suffixe et désactiver au lieu de supprimer)
+          </label>
+        </div>
+
+        <div style="margin-top:16px;">
+          <button id="btn-save-settings" class="primary" ${this._busy ? "disabled" : ""}>Enregistrer les réglages</button>
+        </div>
+      </div>
+    `;
+  }
+
   _render() {
     if (!this.shadowRoot) return;
     const tabs = [
@@ -755,6 +1001,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
       ["bundle", "Import / Export .zbmig"],
       ["pairing", "Ré-appairage Guidé"],
       ["quirks", "Quirks & Sniffer 0xEF00"],
+      ["settings", "Réglages"],
     ];
 
     let body = "";
@@ -766,6 +1013,7 @@ class ZigbeeMigratorPanel extends HTMLElement {
       else if (this._activeTab === "bundle") body = this._renderBundleTab();
       else if (this._activeTab === "pairing") body = this._renderPairingTab();
       else if (this._activeTab === "quirks") body = this._renderQuirksTab();
+      else if (this._activeTab === "settings") body = this._renderSettingsTab();
     }
 
     this.shadowRoot.innerHTML = `
@@ -978,10 +1226,41 @@ class ZigbeeMigratorPanel extends HTMLElement {
 
     r.getElementById("sel-src")?.addEventListener("change", (e) => { this._srcStack = e.target.value; });
     r.getElementById("sel-tgt")?.addEventListener("change", (e) => { this._tgtStack = e.target.value; });
+    r.getElementById("sel-src-chip")?.addEventListener("change", (e) => { this._sourceChip = e.target.value; });
+    r.getElementById("sel-tgt-chip")?.addEventListener("change", (e) => { this._targetChip = e.target.value; });
     r.getElementById("inp-margin")?.addEventListener("change", (e) => { this._margin = e.target.value; });
     r.getElementById("inp-ext")?.addEventListener("change", (e) => { this._extArchivePath = e.target.value; });
     r.getElementById("btn-diff")?.addEventListener("click", () => this._runDiff());
     r.getElementById("btn-migrate")?.addEventListener("click", () => this._runMigration());
+
+    r.getElementById("inp-net-coord-url")?.addEventListener("input", (e) => { this._netCoordUrl = e.target.value; });
+    r.getElementById("inp-net-coord-label")?.addEventListener("input", (e) => { this._netCoordLabel = e.target.value; });
+    r.getElementById("btn-probe-net-coord")?.addEventListener("click", () => this._probeNetworkCoordinator());
+    r.querySelectorAll(".btn-apply-port").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._applyCoordinatorPort(
+          btn.getAttribute("data-stack"),
+          btn.getAttribute("data-port"),
+          btn.getAttribute("data-adapter"),
+          btn.getAttribute("data-baud")
+        );
+      });
+    });
+
+    if (this._settings) {
+      r.getElementById("set-src-stack")?.addEventListener("change", (e) => { this._settings.source_stack = e.target.value; });
+      r.getElementById("set-tgt-stack")?.addEventListener("change", (e) => { this._settings.target_stack = e.target.value; });
+      r.getElementById("set-coord-port")?.addEventListener("change", (e) => { this._settings.coordinator_port = e.target.value; });
+      r.getElementById("set-baudrate")?.addEventListener("change", (e) => { this._settings.baudrate = Number(e.target.value); });
+      r.getElementById("set-margin")?.addEventListener("change", (e) => { this._settings.frame_counter_margin = Number(e.target.value); });
+      r.getElementById("set-legacy-suffix")?.addEventListener("change", (e) => { this._settings.legacy_suffix = e.target.value; });
+      r.getElementById("set-net-coords")?.addEventListener("change", (e) => { this._settings.network_coordinators = e.target.value; });
+      r.getElementById("set-auto-quirks")?.addEventListener("change", (e) => { this._settings.auto_generate_quirks = Boolean(e.target.checked); });
+      r.getElementById("set-auto-backup")?.addEventListener("change", (e) => { this._settings.auto_backup_before_migrate = Boolean(e.target.checked); });
+      r.getElementById("set-auto-port")?.addEventListener("change", (e) => { this._settings.auto_update_coordinator_port = Boolean(e.target.checked); });
+      r.getElementById("set-keep-legacy")?.addEventListener("change", (e) => { this._settings.keep_legacy_entities = Boolean(e.target.checked); });
+      r.getElementById("btn-save-settings")?.addEventListener("click", () => this._saveSettings());
+    }
 
     r.getElementById("inp-bpath")?.addEventListener("change", (e) => { this._bundlePath = e.target.value; });
     r.getElementById("inp-bpass")?.addEventListener("change", (e) => { this._bundlePassword = e.target.value; });
